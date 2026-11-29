@@ -33,7 +33,11 @@ import type { AuthenticatedIdentity } from '../../adapters/auth/auth-port.js';
 import { ApiError } from '../../plugins/error-handler.js';
 import { assertExpectedVersion } from '../concurrency/version-guard.js';
 import type { GroupMemberRow } from '../groups/group-member-reader.js';
-import type { ActiveGroup, GroupAuthorization } from '../groups/permission-service.js';
+import type {
+  ActiveGroup,
+  GroupAuthorization,
+  GroupPermissionService,
+} from '../groups/permission-service.js';
 import { updateShiftAssignments } from '../schedules/shift-assignment-writer.js';
 import { toLatestData } from '../schedules/shared.js';
 import {
@@ -71,8 +75,11 @@ interface DutyAdjustmentContext {
 export class DutyAdjustmentService {
   private readonly services: WorkflowServices;
 
-  public constructor(private readonly databaseClient: DatabaseClient) {
-    this.services = new WorkflowServices(databaseClient);
+  public constructor(
+    private readonly databaseClient: DatabaseClient,
+    permissionService?: GroupPermissionService,
+  ) {
+    this.services = new WorkflowServices(databaseClient, permissionService);
   }
 
   public async preview(
@@ -92,7 +99,9 @@ export class DutyAdjustmentService {
         authorization.group,
         input.overtimeMembershipId,
         input.coveredAssignmentId,
-        authorization.membership.role === 'member' ? authorization.membership.id : null,
+        authorization.membership.role === 'member' && !authorization.canManageExternalDuty
+          ? authorization.membership.id
+          : null,
       );
 
       return context.preview;
@@ -956,7 +965,7 @@ export class DutyAdjustmentService {
     const isParty =
       request.deductedMembershipId === authorization.membership.id ||
       request.overtimeMembershipId === authorization.membership.id;
-    if (authorization.membership.role === 'member') {
+    if (authorization.membership.role === 'member' && !authorization.canManageExternalDuty) {
       if (request.status !== 'completed' || !isParty) {
         throw new ApiError({
           code: 'FORBIDDEN',

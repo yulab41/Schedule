@@ -32,11 +32,13 @@ export type WorkbenchToolAccess = Readonly<
 export function createWorkbenchToolAccess(
   group: GroupSummary | undefined,
   capability: ClientCapabilityResponse,
+  hasPlatformAccess = false,
 ): WorkbenchToolAccess {
   const coreEnabled = capability.global && capability.core;
   const hasGroup = coreEnabled && group !== undefined;
   const isDeveloperAdmin = hasGroup && group.role !== 'guest' && group.isDeveloperAdmin === true;
   const nonGuest = hasGroup && group.role !== 'guest';
+  const canUsePlatformTools = nonGuest && (isDeveloperAdmin || hasPlatformAccess);
   const canUseGroupTools = nonGuest || isDeveloperAdmin;
   const canManage =
     isDeveloperAdmin || (nonGuest && (group.role === 'owner' || group.role === 'administrator'));
@@ -52,8 +54,8 @@ export function createWorkbenchToolAccess(
     manualSchedule: canManage,
     notificationSettings: canUseGroupTools && capability.externalMessages,
     notifications: canUseGroupTools && capability.insights,
-    platformAccounts: isDeveloperAdmin && capability.organization,
-    externalDuty: isDeveloperAdmin && capability.core,
+    platformAccounts: canUsePlatformTools && capability.organization,
+    externalDuty: canUsePlatformTools,
     schedulingConfig: canManage,
     visitorAccess: canManage && capability.insights,
   };

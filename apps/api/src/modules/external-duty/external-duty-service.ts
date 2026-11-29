@@ -26,6 +26,7 @@ import type { AuthenticatedIdentity } from '../../adapters/auth/auth-port.js';
 import { ApiError } from '../../plugins/error-handler.js';
 import { NotificationWriter } from '../notifications/notification-writer.js';
 import { requirePlatformAdmin } from '../platform-admin/platform-admin.js';
+import { GroupPermissionService } from '../groups/permission-service.js';
 import { DutyAdjustmentService } from '../duty-adjustments/duty-adjustment-service.js';
 import { SwapService } from '../swaps/swap-service.js';
 import { ExternalDutySource } from './external-duty-source.js';
@@ -71,13 +72,20 @@ function effectivePublishedAssignment<
 }
 
 export class ExternalDutyService {
+  private readonly swapService: SwapService;
+  private readonly dutyAdjustmentService: DutyAdjustmentService;
+
   private readonly notificationWriter = new NotificationWriter();
 
   public constructor(
     private readonly client: DatabaseClient,
     private readonly adminUids: ReadonlySet<string>,
     private readonly source = new ExternalDutySource(),
-  ) {}
+  ) {
+    const permissions = new GroupPermissionService(adminUids);
+    this.swapService = new SwapService(client, adminUids, permissions);
+    this.dutyAdjustmentService = new DutyAdjustmentService(client, permissions);
+  }
 
   public async list(identity: AuthenticatedIdentity) {
     await this.authorize(identity);
@@ -117,10 +125,10 @@ export class ExternalDutyService {
         push: (identity, date, fingerprint) =>
           this.pushToExternal(identity, date, fingerprint, true),
         scan: () => this.scan(),
-        initiators: (identity, groupId) =>
-          new SwapService(this.client, this.adminUids).listInitiators(identity, groupId),
+        initiators: (identity, groupId) => this.swapService.listInitiators(identity, groupId),
       },
-      this.adminUids,
+      this.swapService,
+      this.dutyAdjustmentService,
     );
   }
 
@@ -311,19 +319,16 @@ export class ExternalDutyService {
           .where(eq(dutyAdjustments.id, action.workflowId))
           .limit(1);
         if (workflow?.status === 'completed')
-          await new DutyAdjustmentService(this.client).revoke(
-            identity,
-            action.groupId,
-            action.workflowId,
-            { expectedVersion: workflow.version, operationId, reason: '排班网页校对撤回' },
-          );
+          await this.dutyAdjustmentService.revoke(identity, action.groupId, action.workflowId, {
+            expectedVersion: workflow.version,
+            operationId,
+            reason: '排班网页校对撤回',
+          });
         else if (workflow?.status === 'pending_target' || workflow?.status === 'pending_approval')
-          await new DutyAdjustmentService(this.client).cancel(
-            identity,
-            action.groupId,
-            action.workflowId,
-            { expectedVersion: workflow.version, operationId },
-          );
+          await this.dutyAdjustmentService.cancel(identity, action.groupId, action.workflowId, {
+            expectedVersion: workflow.version,
+            operationId,
+          });
       } else if (samePublication && action.workflowKind === 'swap' && action.workflowId) {
         const [workflow] = await this.client.database
           .select({ status: swapRequests.status, version: swapRequests.version })
@@ -331,14 +336,13 @@ export class ExternalDutyService {
           .where(eq(swapRequests.id, action.workflowId))
           .limit(1);
         if (workflow?.status === 'completed')
-          await new SwapService(this.client).revokeCompleted(
-            identity,
-            action.groupId,
-            action.workflowId,
-            { expectedVersion: workflow.version, operationId, reason: '排班网页校对撤回' },
-          );
+          await this.swapService.revokeCompleted(identity, action.groupId, action.workflowId, {
+            expectedVersion: workflow.version,
+            operationId,
+            reason: '排班网页校对撤回',
+          });
         else if (workflow?.status === 'pending_target' || workflow?.status === 'pending_approval')
-          await new SwapService(this.client).cancel(identity, action.groupId, action.workflowId, {
+          await this.swapService.cancel(identity, action.groupId, action.workflowId, {
             expectedVersion: workflow.version,
             operationId,
           });
@@ -355,7 +359,7 @@ export class ExternalDutyService {
       action.businessDate,
       baselineName,
     );
-    await new DutyAdjustmentService(this.client).createDirect(identity, action.groupId, {
+    await this.dutyAdjustmentService.createDirect(identity, action.groupId, {
       coveredAssignmentId: current[0]!.id,
       overtimeMembershipId: baselineMembershipId,
       reason: '排班网页校对：恢复发布基线',
@@ -777,14 +781,14 @@ export class ExternalDutyService {
     const target = await this.inboundTarget(identity, date, expectedFingerprint);
     await this.assertSuggestedAction(date, kind, targetAssignmentId);
     if (kind === 'duty') {
-      return new DutyAdjustmentService(this.client).preview(identity, target.groupId, {
+      return this.dutyAdjustmentService.preview(identity, target.groupId, {
         coveredAssignmentId: target.assignmentId,
         overtimeMembershipId: target.membershipId,
       });
     }
     if (!targetAssignmentId) throw conflict('请选择用于交换的第二个班次');
     if (!target.localMembershipId) throw conflict('本系统值班人无法唯一对应成员');
-    return new SwapService(this.client).preview(identity, target.groupId, {
+    return this.swapService.preview(identity, target.groupId, {
       initiatorMembershipId: target.localMembershipId,
       initiatorAssignmentId: target.assignmentId,
       targetAssignmentId,
@@ -826,16 +830,12 @@ export class ExternalDutyService {
         await this.scan();
         return result;
       }
-      const result = await new DutyAdjustmentService(this.client).createDirect(
-        identity,
-        target.groupId,
-        {
-          coveredAssignmentId: target.assignmentId,
-          overtimeMembershipId: target.membershipId,
-          reason: '排班网页校对',
-          operationId,
-        },
-      );
+      const result = await this.dutyAdjustmentService.createDirect(identity, target.groupId, {
+        coveredAssignmentId: target.assignmentId,
+        overtimeMembershipId: target.membershipId,
+        reason: '排班网页校对',
+        operationId,
+      });
       const actorUserId = await this.authorize(identity);
       await this.client.database.insert(externalDutyActions).values({
         id: operationId,
@@ -925,8 +925,7 @@ export class ExternalDutyService {
         involvedRows.some((row) => remote.duties.get(row.businessDate) !== row.remoteName)
       )
         throw conflict('换班方案执行期间排班已变化，请重新校对');
-      const swap = new SwapService(this.client);
-      const preview = await swap.preview(identity, initiator.groupId, {
+      const preview = await this.swapService.preview(identity, initiator.groupId, {
         initiatorMembershipId: current[0].membershipId,
         initiatorAssignmentId: current[0].id,
         targetMembershipId: other[0].membershipId,
@@ -943,7 +942,7 @@ export class ExternalDutyService {
         current[0].name,
         other[0].name,
       ]);
-      const completed = await swap.createDirect(
+      const completed = await this.swapService.createDirect(
         identity,
         initiator.groupId,
         {

@@ -55,6 +55,7 @@ import {
   createRuntimeGuestCalendarDisplaySettingsClient,
   createRuntimeInsightsReadClient,
   createRuntimeP9InsightsActionsClient,
+  readRuntimePlatformMe,
 } from '../../platform/client-core-calendar.js';
 import {
   canUseWorkbenchOfflineFallback,
@@ -325,6 +326,7 @@ interface WorkbenchPageInstance {
   shiftEventRequestSerial: number;
   requestSerial: number;
   requestOwnerId: string | undefined;
+  platformAccessCheck: { ownerId: string; generation: number; allowed: boolean } | undefined;
   selectComponent(selector: string):
     | {
         continueQueuedShift?(): void;
@@ -509,6 +511,7 @@ Page({
   periodShiftQueue: 0,
   requestSerial: 0,
   requestOwnerId: undefined,
+  platformAccessCheck: undefined,
   notificationRequestSerial: 0,
   shiftEventAssignment: undefined,
   shiftEventRequestSerial: 0,
@@ -565,6 +568,7 @@ Page({
     if (!isInitialShow) {
       this._performanceProbe?.start('foreground-ready');
       this.setData({ profileRefreshRevision: this.data.profileRefreshRevision + 1 });
+      if (this.data.activeWorkspace === 'more') void refreshPlatformToolAccess(this);
     }
     if (!isInitialShow) void loadWorkbenchWithCapability(this, { forceRefresh: true });
   },
@@ -619,7 +623,11 @@ Page({
     const ownerId = getStoredWechatProfile()?.id;
     if (ownerId === undefined) return;
     const selectedGroup = this.data.groups.find((group) => group.id === groupId);
-    const toolAccess = createWorkbenchToolAccess(selectedGroup, getClientCapabilitySnapshot());
+    const toolAccess = createWorkbenchToolAccess(
+      selectedGroup,
+      getClientCapabilitySnapshot(),
+      hasPlatformToolAccess(this),
+    );
     if (selectedGroup === undefined) return;
     const activeWorkspace = selectedGroup.role === 'guest' ? 'calendar' : this.data.activeWorkspace;
     this.requestSerial += 1;
@@ -1073,6 +1081,7 @@ Page({
       filterOpen: false,
       groupOpen: false,
     });
+    void refreshPlatformToolAccess(this);
   },
 
   handleOpenManualSchedule(this: WorkbenchPageInstance): void {
@@ -1509,7 +1518,11 @@ async function loadWorkbench(
       page.data.currentGroupId !== selectedGroup.id ||
       page.data.currentGroupRoleKind !== selectedGroup.role;
     if (selectedGroup.role === 'guest') clearWorkbenchCalendarCache(ownerId, selectedGroup.id);
-    const toolAccess = createWorkbenchToolAccess(selectedGroup, getClientCapabilitySnapshot());
+    const toolAccess = createWorkbenchToolAccess(
+      selectedGroup,
+      getClientCapabilitySnapshot(),
+      hasPlatformToolAccess(page),
+    );
     if (groupChanged) {
       resetCalendarContext(page, true);
       page.notificationRequestSerial += 1;
@@ -1549,6 +1562,15 @@ async function loadWorkbench(
         : {}),
       workflowPanelsMounted: toolAccess.leave,
     });
+    if (
+      !groupSnapshotOffline &&
+      page.data.activeWorkspace === 'more' &&
+      selectedGroup.role !== 'guest' &&
+      selectedGroup.isDeveloperAdmin !== true &&
+      (page.platformAccessCheck?.ownerId !== ownerId ||
+        page.platformAccessCheck.generation !== getWechatSessionGeneration())
+    )
+      void refreshPlatformToolAccess(page);
     if (selectedGroup.role === 'guest') stopNotificationPolling(page);
     if (!groupSnapshotOffline) void loadCalendarPreferences(page, selectedGroup.id);
 
@@ -1726,13 +1748,63 @@ function setWorkbenchCapabilityError(page: WorkbenchPageInstance, error: unknown
   });
 }
 
+function hasPlatformToolAccess(page: WorkbenchPageInstance): boolean {
+  const access = page.platformAccessCheck;
+  return (
+    access?.allowed === true &&
+    access.ownerId === getStoredWechatProfile()?.id &&
+    access.generation === getWechatSessionGeneration()
+  );
+}
+
+async function refreshPlatformToolAccess(page: WorkbenchPageInstance): Promise<void> {
+  page.platformAccessCheck = undefined;
+  syncWorkbenchToolAccess(page);
+  const ownerId = getStoredWechatProfile()?.id;
+  const group = page.data.groups.find((candidate) => candidate.id === page.data.currentGroupId);
+  if (
+    ownerId === undefined ||
+    group === undefined ||
+    group.role === 'guest' ||
+    group.isDeveloperAdmin === true
+  )
+    return;
+
+  const check = { ownerId, generation: getWechatSessionGeneration(), allowed: false };
+  page.platformAccessCheck = check;
+  try {
+    const status = await readRuntimePlatformMe(
+      getStoredWechatToken,
+      getWechatRequestAuthentication(),
+    );
+    if (
+      !page.isVisible ||
+      page.data.activeWorkspace !== 'more' ||
+      page.platformAccessCheck !== check ||
+      getStoredWechatProfile()?.id !== ownerId ||
+      getWechatSessionGeneration() !== check.generation
+    )
+      return;
+    if (status.isPlatformAdmin) {
+      check.allowed = true;
+      syncWorkbenchToolAccess(page);
+    }
+  } catch {
+    // An unavailable platform status cannot grant a member extra tools.
+  }
+}
+
 function syncWorkbenchToolAccess(page: WorkbenchPageInstance): WorkbenchToolAccess {
   const capability = getClientCapabilitySnapshot();
   const workflowsEnabled = capability.global && capability.workflows;
   const currentGroup = page.data.groups.find(
     (candidate) => candidate.id === page.data.currentGroupId,
   );
-  const toolAccess = createWorkbenchToolAccess(currentGroup, capability);
+  const toolAccess = createWorkbenchToolAccess(
+    currentGroup,
+    capability,
+    hasPlatformToolAccess(page),
+  );
   if (!toolAccess.calendarEvents && page.data.shiftEventSheetOpen) {
     invalidateShiftEventRequest(page);
     page.setData(emptyShiftEventDataPatch());

@@ -3,6 +3,8 @@ import {
   calendarReadModelDecoder,
   createAuthenticationRequiredError,
   createCalendarPreferencesClient,
+  createCompactDecoder,
+  defineClientEndpoint,
   createGuestCalendarDisplaySettingsClient,
   type GuestCalendarDisplaySettingsClient,
   createCalendarReadClient,
@@ -49,6 +51,7 @@ import {
   type VisitorAccessReadClient,
 } from '@schedule/client-core';
 import type { ClientEndpoint } from '@schedule/client-core';
+import type { PlatformMeResponse } from '@schedule/contracts';
 import {
   requireClientCapability,
   type ClientCapabilityRequirement,
@@ -227,6 +230,32 @@ function createRuntimeWxJsonTransport(
     ...(isRequestContextCurrent === undefined ? {} : { isRequestContextCurrent }),
     request: (requestOptions) => wx.request(requestOptions),
   });
+}
+
+const platformMeEndpoint = /* @__PURE__ */ defineClientEndpoint<
+  Record<string, never>,
+  PlatformMeResponse
+>({
+  id: 'platform.me',
+  auth: 'bearer',
+  method: 'GET',
+  path: () => '/platform/me',
+  decoder: /* @__PURE__ */ createCompactDecoder<PlatformMeResponse>({
+    type: 'object',
+    properties: { isPlatformAdmin: { type: 'boolean' } },
+    required: ['isPlatformAdmin'],
+    additionalProperties: false,
+  }),
+});
+
+export function readRuntimePlatformMe(
+  getAccessToken: () => string | undefined,
+  authentication: RuntimeWechatRequestAuthentication,
+): Promise<PlatformMeResponse> {
+  return createRuntimeWxJsonTransport(getAccessToken, authentication).request(
+    platformMeEndpoint,
+    {},
+  );
 }
 
 export function createRuntimeManualScheduleClient(

@@ -44,6 +44,16 @@ describe('Mini workbench tool access matrix', () => {
     expect(visibleTools(access)).toEqual(workbenchToolIds);
   });
 
+  it('adds just the two authorized platform tools to a group member', () => {
+    const access = createWorkbenchToolAccess(group('member'), capability(), true);
+    expect(visibleTools(access)).toEqual([
+      ...visibleTools(createWorkbenchToolAccess(group('member'), capability())),
+      'platformAccounts',
+      'externalDuty',
+    ]);
+    expect(visibleTools(createWorkbenchToolAccess(group('guest'), capability(), true))).toEqual([]);
+  });
+
   it('never escalates a guest through a developer-admin flag', () => {
     expect(
       visibleTools(

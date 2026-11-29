@@ -6,6 +6,7 @@ import {
   groupMemberships,
   groups,
   migrateDatabase,
+  withTransaction,
   users,
   type DatabaseClient,
   type DatabaseConnectionOptions,
@@ -16,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { AuthPort } from '../../adapters/auth/auth-port.js';
 import { createApp } from '../../app.js';
+import { GroupPermissionService } from './permission-service.js';
 
 const migrationsDirectory = fileURLToPath(new URL('../../../../../migrations', import.meta.url));
 const databaseOptions = getTestDatabaseOptions();
@@ -71,6 +73,33 @@ describeWithDatabase('group permissions, contacts, and ownership', () => {
     if (client !== undefined) {
       await client.close();
     }
+  });
+
+  it('allows the scoped webpage reconciliation workflows for an allowlisted group member', async () => {
+    const groupId = await createClaimedGroup();
+    const actor = { cloudbaseUid: 'cloudbase-candidate' };
+    const otherActor = { cloudbaseUid: 'cloudbase-outsider' };
+    const scoped = new GroupPermissionService(
+      new Set([actor.cloudbaseUid, otherActor.cloudbaseUid]),
+    );
+    for (const operation of ['manageSwaps', 'manageDutyAdjustments'] as const) {
+      await expect(
+        withTransaction(client, (tx) => scoped.requirePermission(tx, actor, groupId, operation)),
+      ).resolves.toMatchObject({ membership: { role: 'member' }, canManageExternalDuty: true });
+      await expect(
+        withTransaction(client, (tx) =>
+          new GroupPermissionService().requirePermission(tx, actor, groupId, operation),
+        ),
+      ).rejects.toMatchObject({ statusCode: 403 });
+    }
+    await expect(
+      withTransaction(client, (tx) => scoped.requirePermission(tx, actor, groupId, 'manageRoster')),
+    ).rejects.toMatchObject({ statusCode: 403 });
+    await expect(
+      withTransaction(client, (tx) =>
+        scoped.requirePermission(tx, otherActor, groupId, 'manageSwaps'),
+      ),
+    ).rejects.toMatchObject({ statusCode: 403 });
   });
 
   it('lets only the owner add and remove administrators, while administrators manage the roster', async () => {

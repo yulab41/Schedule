@@ -26,7 +26,10 @@ import { and, asc, desc, eq, gt, inArray, lt, or, sql, type SQL } from 'drizzle-
 
 import type { AuthenticatedIdentity } from '../../adapters/auth/auth-port.js';
 import { ApiError } from '../../plugins/error-handler.js';
-import { canReadDirectory, GroupPermissionService } from '../groups/permission-service.js';
+import {
+  canViewAdministratorDirectoryEntries,
+  GroupPermissionService,
+} from '../groups/permission-service.js';
 import { DirectoryFacetCache } from './directory-facet-cache.js';
 import {
   measureDirectoryPhase,
@@ -163,7 +166,7 @@ export class DirectoryQuery {
           Math.round((performance.now() - transactionStartedAt) * 10) / 10,
         );
       }
-      const userId = await measureDirectoryPhase(timing, 'permissionMs', () =>
+      const authorization = await measureDirectoryPhase(timing, 'permissionMs', () =>
         this.requireDirectoryAccess(transaction, identity, groupId),
       );
       const batch = await measureDirectoryPhase(timing, 'batchMs', () =>
@@ -171,8 +174,14 @@ export class DirectoryQuery {
       );
       const listEntries =
         effectivePlan === 'candidate' ? listDirectoryEntriesCandidate : listDirectoryEntries;
-      const page = await listEntries(transaction, batch.id, query, true, timing);
-      return { page, userId };
+      const page = await listEntries(
+        transaction,
+        batch.id,
+        query,
+        canViewAdministratorDirectoryEntries(authorization),
+        timing,
+      );
+      return { page, userId: authorization.user.id };
     });
     if (countQuery && query.cursor === undefined)
       await this.options.recordSuccessfulQuery?.(userId, directoryKind);
@@ -185,28 +194,38 @@ export class DirectoryQuery {
     directoryKind: DirectoryKind = 'internal',
   ): Promise<DirectoryFacetSnapshot> {
     return withTransaction(this.databaseClient, async (transaction) => {
-      await this.requireDirectoryAccess(transaction, identity, groupId);
+      const authorization = await this.requireDirectoryAccess(transaction, identity, groupId);
       const batch = await getPublishedBatch(transaction, directoryKind);
-      return this.facetCache.getOrLoad(`${groupId}:${directoryKind}:${batch.id}`, async () => {
-        const rows = await transaction
-          .select({
-            building: directoryEntries.buildingName,
-            campusCode: directoryCampuses.code,
-            campusDisplayOrder: directoryCampuses.displayOrder,
-            campusName: directoryCampuses.name,
-            department: directoryEntries.departmentName,
-            entryKind: directoryEntries.entryKind,
-            floor: directoryEntries.floorName,
-            section: directoryEntries.sectionName,
-            subunit: directoryEntries.subunitName,
-          })
-          .from(directoryEntries)
-          .innerJoin(directoryCampuses, eq(directoryCampuses.id, directoryEntries.campusId))
-          .where(eq(directoryEntries.batchId, batch.id))
-          .orderBy(asc(directoryCampuses.displayOrder), asc(directoryEntries.displayOrder));
+      const administrator = canViewAdministratorDirectoryEntries(authorization);
+      const visibilityKey = administrator ? 'administrator' : 'member';
+      return this.facetCache.getOrLoad(
+        `${groupId}:${directoryKind}:${batch.id}:${visibilityKey}`,
+        async () => {
+          const rows = await transaction
+            .select({
+              building: directoryEntries.buildingName,
+              campusCode: directoryCampuses.code,
+              campusDisplayOrder: directoryCampuses.displayOrder,
+              campusName: directoryCampuses.name,
+              department: directoryEntries.departmentName,
+              entryKind: directoryEntries.entryKind,
+              floor: directoryEntries.floorName,
+              section: directoryEntries.sectionName,
+              subunit: directoryEntries.subunitName,
+            })
+            .from(directoryEntries)
+            .innerJoin(directoryCampuses, eq(directoryCampuses.id, directoryEntries.campusId))
+            .where(
+              and(
+                eq(directoryEntries.batchId, batch.id),
+                administrator ? undefined : eq(directoryEntries.visibility, 'member'),
+              ),
+            )
+            .orderBy(asc(directoryCampuses.displayOrder), asc(directoryEntries.displayOrder));
 
-        return buildFacetSnapshot(batch, rows);
-      });
+          return buildFacetSnapshot(batch, rows);
+        },
+      );
     });
   }
 
@@ -217,10 +236,15 @@ export class DirectoryQuery {
     directoryKind: DirectoryKind = 'internal',
   ): Promise<DirectoryEntryLookupResponse> {
     return withTransaction(this.databaseClient, async (transaction) => {
-      await this.requireDirectoryAccess(transaction, identity, groupId);
+      const authorization = await this.requireDirectoryAccess(transaction, identity, groupId);
       const batch = await getPublishedBatch(transaction, directoryKind);
       return {
-        entries: await lookupDirectoryEntries(transaction, batch.id, entryIds, true),
+        entries: await lookupDirectoryEntries(
+          transaction,
+          batch.id,
+          entryIds,
+          canViewAdministratorDirectoryEntries(authorization),
+        ),
       };
     });
   }
@@ -229,21 +253,13 @@ export class DirectoryQuery {
     transaction: DatabaseTransaction,
     identity: AuthenticatedIdentity,
     groupId: string,
-  ): Promise<string> {
-    const authorization = await this.permissionService.requireReadPermission(
+  ) {
+    return this.permissionService.requireReadPermission(
       transaction,
       identity,
       groupId,
       'viewDirectory',
     );
-    if (!canReadDirectory(authorization)) {
-      throw new ApiError({
-        code: 'FORBIDDEN',
-        statusCode: 403,
-        userMessage: '通讯录仅向群主、群管理员和后台管理员开放。',
-      });
-    }
-    return authorization.user.id;
   }
 }
 

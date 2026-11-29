@@ -35,7 +35,11 @@ import type { AuthenticatedIdentity } from '../../adapters/auth/auth-port.js';
 import { ApiError } from '../../plugins/error-handler.js';
 import { assertExpectedVersion } from '../concurrency/version-guard.js';
 import type { GroupMemberRow } from '../groups/group-member-reader.js';
-import type { ActiveGroup, GroupAuthorization } from '../groups/permission-service.js';
+import type {
+  ActiveGroup,
+  GroupAuthorization,
+  GroupPermissionService,
+} from '../groups/permission-service.js';
 import { updateShiftAssignments } from '../schedules/shift-assignment-writer.js';
 import { toLatestData } from '../schedules/shared.js';
 import {
@@ -83,8 +87,9 @@ export class SwapService {
   public constructor(
     private readonly databaseClient: DatabaseClient,
     private readonly platformAdminUids: ReadonlySet<string> = parsePlatformAdminUids(process.env),
+    permissionService?: GroupPermissionService,
   ) {
-    this.services = new WorkflowServices(databaseClient);
+    this.services = new WorkflowServices(databaseClient, permissionService);
   }
 
   public async recordHistoricalCompleted(input: {
@@ -525,7 +530,11 @@ export class SwapService {
         const isParty =
           request.initiatorMembershipId === authorization.membership.id ||
           request.targetMembershipId === authorization.membership.id;
-        if (authorization.membership.role === 'member' && !isParty) {
+        if (
+          authorization.membership.role === 'member' &&
+          !authorization.canManageExternalDuty &&
+          !isParty
+        ) {
           throw new ApiError({
             code: 'FORBIDDEN',
             statusCode: 403,

@@ -34,6 +34,79 @@ describe('P6-A workbench runtime coordination', () => {
     vi.unstubAllGlobals();
   });
 
+  it('shows and opens both platform tools after checking the signed-in member authorization', async () => {
+    const pending = [];
+    const navigateTo = vi.fn();
+    const runtime = createWx(createStorage(), (options) => {
+      if (!options.url.endsWith('/platform/me')) throw new Error('Unexpected request');
+      pending.push(options);
+    });
+    vi.stubGlobal('wx', { ...runtime, navigateTo });
+    await import('../src/pages/workbench/index.ts');
+    await enableTestClientCapabilities();
+    const instance = createPageInstance(definition);
+    instance.setData({ groups: [groupSummary()], currentGroupId: groupSummary().id });
+
+    definition.handleMoreNav.call(instance);
+    await vi.waitFor(() => expect(pending).toHaveLength(1));
+    expect(instance.data.toolAccess.platformAccounts).toBe(false);
+    pending[0].success({ data: { isPlatformAdmin: true }, statusCode: 200 });
+    await vi.waitFor(() => expect(instance.data.toolAccess.platformAccounts).toBe(true));
+    expect(instance.data.toolAccess).toMatchObject({
+      externalDuty: true,
+      manualSchedule: false,
+      qrVisitor: false,
+    });
+    definition.handleOpenPlatformAccounts.call(instance);
+    definition.handleOpenExternalDuty.call(instance);
+    expect(navigateTo.mock.calls.map(([options]) => options.url)).toEqual([
+      '/subpackages/organization/pages/platform-accounts/index?groupId=group-1',
+      '/subpackages/insights/pages/external-duty/index?groupId=group-1',
+    ]);
+
+    definition.handleMoreNav.call(instance);
+    await vi.waitFor(() => expect(pending).toHaveLength(2));
+    expect(instance.data.toolAccess).toMatchObject({
+      platformAccounts: false,
+      externalDuty: false,
+    });
+    definition.handleMoreNav.call(instance);
+    await vi.waitFor(() => expect(pending).toHaveLength(3));
+    pending[1].success({ data: { isPlatformAdmin: true }, statusCode: 200 });
+    pending[2].success({ data: { isPlatformAdmin: false }, statusCode: 200 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(instance.data.toolAccess).toMatchObject({
+      platformAccounts: false,
+      externalDuty: false,
+    });
+  });
+
+  it('loads platform status once when the signed-in member opens More before groups finish loading', async () => {
+    let groupsRequest;
+    const checked = vi.fn();
+    vi.stubGlobal(
+      'wx',
+      createWx(createStorage(), (options) => {
+        if (options.url.endsWith('/groups')) groupsRequest = options;
+        else if (options.url.endsWith('/platform/me')) {
+          checked();
+          options.success({ data: { isPlatformAdmin: true }, statusCode: 200 });
+        } else options.fail({ errMsg: 'request:fail' });
+      }),
+    );
+    await import('../src/pages/workbench/index.ts');
+    await enableTestClientCapabilities();
+    const instance = createPageInstance(definition);
+    definition.onLoad.call(instance);
+    definition.handleMoreNav.call(instance);
+    await vi.waitFor(() => expect(groupsRequest).toBeDefined());
+    expect(checked).not.toHaveBeenCalled();
+    groupsRequest.success({ data: [groupSummary()], statusCode: 200 });
+    await vi.waitFor(() => expect(instance.data.toolAccess.platformAccounts).toBe(true));
+    expect(instance.data.toolAccess.externalDuty).toBe(true);
+    expect(checked).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['month', 'week', 'list'])(
     'locates the current duty day after a long-lived %s page crosses handover',
     async (viewMode) => {

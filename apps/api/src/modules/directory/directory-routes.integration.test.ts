@@ -108,15 +108,9 @@ describeWithDatabase('internal directory routes', () => {
           expect(allowed.statusCode).toBe(200);
           expect(allowed.headers['cache-control']).toBe('no-store');
         }
-        const denied = await app.inject({ ...request, headers: memberHeaders });
-        expect(denied.statusCode).toBe(403);
-        expect(denied.json()).toEqual({
-          error: {
-            code: 'FORBIDDEN',
-            message: '通讯录仅向群主、群管理员和后台管理员开放。',
-            requestId: expect.any(String),
-          },
-        });
+        const member = await app.inject({ ...request, headers: memberHeaders });
+        expect(member.statusCode).toBe(200);
+        expect(member.headers['cache-control']).toBe('no-store');
       }
     }
     const legacy = await app.inject({ url: activityUrl, headers: adminHeaders });
@@ -137,16 +131,20 @@ describeWithDatabase('internal directory routes', () => {
       url: `${root}/employee-directory/facets`,
       headers: groupAdminHeaders,
     });
-    expect(revoked.statusCode).toBe(403);
+    expect(revoked.statusCode).toBe(200);
+    expect(revoked.json().totalCount).toBe(3);
     expect(
       (await app.inject({ url: `${activityUrl}?includeDirectory=true`, headers: memberHeaders }))
         .statusCode,
     ).toBe(403);
   });
 
-  it('rejects both directory types for members with only platform allowlist access', async () => {
-    const headers = { authorization: 'Bearer platform-allowlist-token' };
-    const accountList = await app.inject({ url: '/platform-admin/users/details', headers });
+  it('shows member-visible entries in both directories without elevating a platform allowlist member', async () => {
+    const allowlistHeaders = { authorization: 'Bearer platform-allowlist-token' };
+    const accountList = await app.inject({
+      url: '/platform-admin/users/details',
+      headers: allowlistHeaders,
+    });
     expect(accountList.statusCode).toBe(200);
 
     const root = `/groups/${groupId}`;
@@ -154,18 +152,34 @@ describeWithDatabase('internal directory routes', () => {
       if (directory === 'employee-directory') {
         await client.database.update(directoryImportBatches).set({ directoryKind: 'employee' });
       }
-      const requests = [
-        { method: 'GET', url: `${root}/${directory}` },
-        { method: 'GET', url: `${root}/${directory}/facets` },
-        {
+      const path = `${root}/${directory}`;
+      const admin = { authorization: 'Bearer administrator-token' };
+      const all = await app.inject({ url: path, headers: admin });
+      const allEntries: { id: string; department: string }[] = all.json().entries;
+      expect(allEntries).toHaveLength(4);
+      const adminFacets = await app.inject({ url: `${path}/facets`, headers: admin });
+      expect(adminFacets.json().totalCount).toBe(4);
+      const memberIds = allEntries
+        .filter((entry) => entry.department !== '保卫处')
+        .map(({ id }) => id);
+      expect(memberIds).toHaveLength(3);
+
+      for (const headers of [allowlistHeaders, { authorization: 'Bearer member-token' }]) {
+        const list = await app.inject({ url: path, headers });
+        expect(list.statusCode).toBe(200);
+        expect(list.json().entries.map(({ id }: { id: string }) => id)).toEqual(memberIds);
+        const facets = await app.inject({ url: `${path}/facets`, headers });
+        expect(facets.statusCode).toBe(200);
+        expect(facets.json().totalCount).toBe(3);
+        expect(JSON.stringify(facets.json())).not.toContain('保卫处');
+        const lookup = await app.inject({
           method: 'POST',
-          url: `${root}/${directory}/lookup`,
-          payload: { entryIds: [randomUUID()] },
-        },
-      ] as const;
-      for (const request of requests) {
-        const response = await app.inject({ ...request, headers });
-        expect(response.statusCode, request.url).toBe(403);
+          url: `${path}/lookup`,
+          headers,
+          payload: { entryIds: allEntries.map(({ id }) => id) },
+        });
+        expect(lookup.statusCode).toBe(200);
+        expect(lookup.json().entries.map(({ id }: { id: string }) => id)).toEqual(memberIds);
       }
     }
   });
@@ -231,8 +245,8 @@ describeWithDatabase('internal directory routes', () => {
     }
   });
 
-  it('allows active administrators while rejecting members, guests, outsiders, and anonymous access', async () => {
-    for (const token of ['owner-token', 'administrator-token', 'developer-token']) {
+  it('allows active members and administrators while rejecting guests, outsiders, and anonymous access', async () => {
+    for (const token of ['owner-token', 'administrator-token', 'developer-token', 'member-token']) {
       const response = await app.inject({
         headers: { authorization: `Bearer ${token}` },
         method: 'GET',
@@ -241,7 +255,7 @@ describeWithDatabase('internal directory routes', () => {
       expect(response.statusCode, response.payload).toBe(200);
     }
 
-    for (const token of ['member-token', 'guest-token', 'outsider-token']) {
+    for (const token of ['guest-token', 'outsider-token']) {
       const response = await app.inject({
         headers: { authorization: `Bearer ${token}` },
         method: 'GET',
@@ -366,7 +380,9 @@ describeWithDatabase('internal directory routes', () => {
       payload: { entryIds },
       url: `/groups/${groupId}/directory/lookup`,
     });
-    expect(memberResponse.statusCode).toBe(403);
+    expect(memberResponse.statusCode).toBe(200);
+    expect(memberResponse.json().entries).toHaveLength(3);
+    expect(JSON.stringify(memberResponse.json())).not.toContain('保卫处');
     const ownerResponse = await app.inject({
       headers: { authorization: 'Bearer owner-token' },
       method: 'POST',

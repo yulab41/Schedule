@@ -15,13 +15,15 @@ import { WorkflowSelfHealingService } from './workflow-self-healing-service.js';
 export class WorkflowServices {
   public readonly eventWriter = new EventWriter();
   public readonly notificationWriter = new NotificationWriter();
-  public readonly permissionService = new GroupPermissionService();
   public readonly memberReader = new GroupMemberReader();
   public readonly workflowConflictService = new WorkflowConflictService();
   public readonly statisticsService: StatisticsService;
   public readonly workflowSelfHealingService: WorkflowSelfHealingService;
 
-  public constructor(public readonly databaseClient: DatabaseClient) {
+  public constructor(
+    public readonly databaseClient: DatabaseClient,
+    public readonly permissionService = new GroupPermissionService(),
+  ) {
     this.statisticsService = new StatisticsService(databaseClient);
     this.workflowSelfHealingService = new WorkflowSelfHealingService(databaseClient);
   }

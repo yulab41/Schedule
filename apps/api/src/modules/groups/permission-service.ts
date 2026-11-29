@@ -60,9 +60,13 @@ export interface GroupAuthorization {
   readonly group: ActiveGroup;
   readonly membership: ActiveGroupMembership;
   readonly user: ActiveGroupUser;
+  readonly canManageExternalDuty?: true;
 }
 
-export function canReadDirectory({ user, membership }: GroupAuthorization): boolean {
+export function canViewAdministratorDirectoryEntries({
+  user,
+  membership,
+}: GroupAuthorization): boolean {
   return (
     user.isDeveloperAdmin || membership.role === 'owner' || membership.role === 'administrator'
   );
@@ -115,6 +119,8 @@ const permissionsByRole: Readonly<
 };
 
 export class GroupPermissionService {
+  public constructor(private readonly externalDutyAdminUids?: ReadonlySet<string>) {}
+
   // This narrowly scoped entry point never returns a synthetic membership and
   // cannot be used by write, member-directory or configuration permissions.
   public async requireGuestCalendarAccess(
@@ -179,7 +185,17 @@ export class GroupPermissionService {
       });
     }
 
-    if (!user.isDeveloperAdmin && !permissionsByRole[membership.role].includes(permission)) {
+    const canManageExternalDuty =
+      membership.role === 'member' &&
+      this.externalDutyAdminUids?.has(identity.cloudbaseUid) === true;
+    const canReconcileWorkflow =
+      canManageExternalDuty &&
+      (permission === 'manageSwaps' || permission === 'manageDutyAdjustments');
+    if (
+      !user.isDeveloperAdmin &&
+      !permissionsByRole[membership.role].includes(permission) &&
+      !canReconcileWorkflow
+    ) {
       throw new ApiError({
         code: 'FORBIDDEN',
         statusCode: 403,
@@ -187,7 +203,12 @@ export class GroupPermissionService {
       });
     }
 
-    return { group, membership, user };
+    return {
+      group,
+      membership,
+      user,
+      ...(canManageExternalDuty ? { canManageExternalDuty: true } : {}),
+    };
   }
 
   // Readers share authorization locks until commit, so revocation still waits for

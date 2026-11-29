@@ -51,7 +51,8 @@ export class ExternalDutyResolver {
   public constructor(
     private readonly client: DatabaseClient,
     private readonly ports: ResolvePorts,
-    private readonly platformAdminUids?: ReadonlySet<string>,
+    private readonly swap = new SwapService(client),
+    private readonly duty = new DutyAdjustmentService(client),
   ) {}
 
   private async prepare(identity: AuthenticatedIdentity, input: ResolveDutyInput) {
@@ -172,27 +173,19 @@ export class ExternalDutyResolver {
       const first = plan.swaps[0]!;
       const a = plan.items.find((item) => item.row.businessDate === first.date)!;
       const b = plan.items.find((item) => item.row.businessDate === first.targetDate)!;
-      const preview = await new SwapService(this.client, this.platformAdminUids).preview(
-        identity,
-        a.row.groupId,
-        {
-          initiatorAssignmentId: a.local.id,
-          initiatorMembershipId: a.local.membershipId!,
-          targetAssignmentId: b.local.id,
-          targetMembershipId: b.local.membershipId!,
-        },
-      );
+      const preview = await this.swap.preview(identity, a.row.groupId, {
+        initiatorAssignmentId: a.local.id,
+        initiatorMembershipId: a.local.membershipId!,
+        targetAssignmentId: b.local.id,
+        targetMembershipId: b.local.membershipId!,
+      });
       conflicts.push(...preview.conflicts);
     } else if (plan.kind === 'duty') {
       for (const item of plan.items) {
-        const preview = await new DutyAdjustmentService(this.client).preview(
-          identity,
-          item.row.groupId,
-          {
-            coveredAssignmentId: item.local.id,
-            overtimeMembershipId: item.targetMember,
-          },
-        );
+        const preview = await this.duty.preview(identity, item.row.groupId, {
+          coveredAssignmentId: item.local.id,
+          overtimeMembershipId: item.targetMember,
+        });
         conflicts.push(...preview.conflicts);
       }
     }
@@ -305,8 +298,7 @@ export class ExternalDutyResolver {
         }));
         let workflow;
         if (b) {
-          const swap = new SwapService(this.client, this.platformAdminUids);
-          const preview = await swap.preview(identity, a.row.groupId, {
+          const preview = await this.swap.preview(identity, a.row.groupId, {
             initiatorAssignmentId: a.local.id,
             initiatorMembershipId: a.local.membershipId!,
             targetAssignmentId: b.local.id,
@@ -314,7 +306,7 @@ export class ExternalDutyResolver {
           });
           if (preview.conflicts.length) throw stale(preview.conflicts[0]!.message);
           assertBudget(claimedAt);
-          workflow = await swap.createDirect(
+          workflow = await this.swap.createDirect(
             identity,
             a.row.groupId,
             {
@@ -326,14 +318,13 @@ export class ExternalDutyResolver {
             expected,
           );
         } else {
-          const duty = new DutyAdjustmentService(this.client);
-          const preview = await duty.preview(identity, a.row.groupId, {
+          const preview = await this.duty.preview(identity, a.row.groupId, {
             coveredAssignmentId: a.local.id,
             overtimeMembershipId: a.targetMember,
           });
           if (preview.conflicts.length) throw stale(preview.conflicts[0]!.message);
           assertBudget(claimedAt);
-          workflow = await duty.createDirect(
+          workflow = await this.duty.createDirect(
             identity,
             a.row.groupId,
             {

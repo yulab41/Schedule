@@ -35,7 +35,10 @@ import {
   isMobilePhoneConsentEffective,
   maskMobilePhone,
 } from './mobile-phone-consent.js';
-import { canReadDirectory, GroupPermissionService } from './permission-service.js';
+import {
+  canViewAdministratorDirectoryEntries,
+  GroupPermissionService,
+} from './permission-service.js';
 import { readMemberEmployeeCodes } from './group-member-directory-codes.js';
 import {
   createOrganizationFingerprint,
@@ -116,7 +119,10 @@ export class ContactService {
             isMobilePhoneConsentEffective(authorization.group.id, contact.membershipId, contact),
         ),
       );
-      if (options.includeEmployeeCodes !== true || !canReadDirectory(authorization)) {
+      if (
+        options.includeEmployeeCodes !== true ||
+        !canViewAdministratorDirectoryEntries(authorization)
+      ) {
         return visibleContacts;
       }
       const codes = await readMemberEmployeeCodes(
