@@ -170,6 +170,7 @@ describe('MINI-G1-002 workbench holiday request plan', () => {
     const first = await startWorkbench(request, storage);
     await vi.waitFor(() => expect(first.data.state).toBe('ready'));
     expect(holidayRequestCount).toBe(1);
+    first.onHide.call(first);
 
     // A brand new page instance in the same client reuses the stored payload.
     vi.resetModules();
@@ -177,15 +178,18 @@ describe('MINI-G1-002 workbench holiday request plan', () => {
     await vi.waitFor(() => expect(second.data.state).toBe('ready'));
     expect(holidayRequestCount).toBe(1);
     expect(second.holidays).toEqual(holidays2026);
+    second.onHide.call(second);
 
     // After the one-day TTL the payload is revalidated exactly once.
     vi.setSystemTime(new Date('2026-09-16T06:00:00.000Z'));
     vi.resetModules();
     const third = await startWorkbench(request, storage);
-    // The cached window paints (and reports ready) before the revalidation
-    // lands, so wait for the request itself rather than for the state.
-    await vi.waitFor(() => expect(holidayRequestCount).toBe(2));
+    // A new session must finish validation before showing an expired window.
+    await vi.waitFor(() => expect(third.data.workspaceReady.calendar).toBe(true));
+    expect(holidayRequestCount).toBe(2);
     expect(third.data.state).toBe('ready');
+    expect(third.holidays).toEqual(holidays2026);
+    third.onHide.call(third);
   });
 });
 

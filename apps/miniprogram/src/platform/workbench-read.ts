@@ -82,7 +82,7 @@ export function createWorkbenchReadClient(): {
   ) => Promise<CalendarReadModel>;
   readonly getMembers: (groupId: string) => Promise<readonly WorkbenchMember[]>;
   readonly getHolidays: (year: number) => Promise<HolidayReadModel>;
-  readonly listGroups: () => Promise<readonly GroupSummary[]>;
+  readonly listGroups: (isCurrent?: () => boolean) => Promise<readonly GroupSummary[]>;
 } {
   const authentication = getWechatRequestAuthentication();
   const calendarClient = createRuntimeCalendarReadClient(getStoredWechatToken, authentication);
@@ -104,10 +104,14 @@ export function createWorkbenchReadClient(): {
         ({ id, isCurrentUser, realName, role }) => ({ id, isCurrentUser, realName, role }),
       ),
     getHolidays: (year) => calendarClient.getHolidays(year),
-    listGroups: async () => {
-      const groups = await organizationReadClient.listGroups();
+    listGroups: async (isCurrent) => {
       const ownerId = getStoredWechatProfile()?.id;
-      if (ownerId !== undefined) {
+      const groups = await organizationReadClient.listGroups();
+      if (
+        ownerId !== undefined &&
+        ownerId === getStoredWechatProfile()?.id &&
+        (isCurrent?.() ?? true)
+      ) {
         writeWorkbenchGroupSnapshot(ownerId, groups);
         pruneWorkbenchCaches(ownerId, new Set(groups.map((group) => group.id)));
       }
@@ -446,13 +450,28 @@ export function writeWorkbenchCache(
  */
 export const WORKBENCH_MONTH_CACHE_LIMIT = 24;
 
+// Renew only the exact visible snapshot confirmed online. An old response
+// must not recreate a month that another request removed or replaced.
+export function confirmWorkbenchMonth(
+  ownerId: string,
+  groupId: string,
+  month: string,
+  savedAt: number,
+  now = Date.now(),
+): void {
+  if (now - savedAt < WORKBENCH_CACHE_TTL_MS / 2) return;
+  const key = getWorkbenchCacheKey(ownerId, groupId, month);
+  const previous = readStorage(key);
+  if (isRecord(previous) && previous.savedAt === savedAt) {
+    writeStorage(key, { ...previous, savedAt: now });
+  }
+}
+
 /**
  * Drops the oldest cached months for one owner+group beyond the limit.
  *
- * Recency is the last successful write, which for this read pattern is the same
- * as the last time the month was fetched. Served-from-cache reads deliberately
- * do not refresh the timestamp: touching seven keys on every foreground return
- * would cost more than the eviction it would prevent.
+ * Recency tracks successful writes, including a renewed online validation.
+ * Reading an offline copy never extends its lifetime.
  */
 export function pruneWorkbenchMonthCache(ownerId: string, groupId: string): void {
   const prefix = `${WORKBENCH_CACHE_V2_PREFIX}${ownerId}:${groupId}:`;
@@ -554,6 +573,53 @@ export function clearWorkbenchGroupCaches(ownerId: string, groupId: string): voi
 
 export function writeStoredWorkbenchGroupId(ownerId: string, groupId: string): void {
   writeStorage(WORKBENCH_GROUP_STORAGE_KEY, { groupId, ownerId });
+}
+
+interface CalendarDisplay {
+  readonly view: 'month' | 'week' | 'list';
+  readonly monthShiftTypeId: string | null;
+}
+
+export function rememberWorkbenchDisplay(
+  ownerId: string,
+  group: GroupSummary,
+  display: CalendarDisplay,
+): void {
+  if (group.role === 'guest' || readStoredWorkbenchGroupId(ownerId) !== group.id) return;
+  writeStorage(WORKBENCH_GROUP_STORAGE_KEY, {
+    ownerId,
+    groupId: group.id,
+    display: { ...display, version: group.version, role: group.role, savedAt: Date.now() },
+  });
+}
+
+export function readWorkbenchDisplay(
+  ownerId: string,
+  group: GroupSummary,
+  now = Date.now(),
+): CalendarDisplay | undefined {
+  const selection = readStorage(WORKBENCH_GROUP_STORAGE_KEY);
+  if (
+    group.role === 'guest' ||
+    !isRecord(selection) ||
+    selection.ownerId !== ownerId ||
+    selection.groupId !== group.id ||
+    !isRecord(selection.display)
+  )
+    return undefined;
+  const { savedAt, version, role, view, monthShiftTypeId } = selection.display;
+  if (
+    typeof savedAt !== 'number' ||
+    !Number.isFinite(savedAt) ||
+    savedAt > now ||
+    now - savedAt >= WORKBENCH_CACHE_TTL_MS ||
+    version !== group.version ||
+    role !== group.role ||
+    (view !== 'month' && view !== 'week' && view !== 'list') ||
+    (monthShiftTypeId !== null && typeof monthShiftTypeId !== 'string')
+  )
+    return undefined;
+  return { view, monthShiftTypeId };
 }
 
 export function canUseWorkbenchOfflineFallback(error: unknown): boolean {

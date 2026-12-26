@@ -21,6 +21,43 @@ describe('bounded persistent workbench reads', () => {
   });
   afterEach(() => vi.unstubAllGlobals());
 
+  it('keeps a preview scoped to the selected member, role, group version and 24-hour lifetime', async () => {
+    const cache = await import('../src/platform/workbench-read.ts');
+    const group = { id: 'group-1', version: 4, role: 'member' };
+    const display = { view: 'week', monthShiftTypeId: null };
+    cache.writeStoredWorkbenchGroupId('owner', group.id);
+    expect(cache.readWorkbenchDisplay('owner', group)).toBeUndefined();
+    cache.rememberWorkbenchDisplay('owner', group, display);
+    const selected = storage.get(cache.WORKBENCH_GROUP_STORAGE_KEY);
+    expect(cache.readWorkbenchDisplay('owner', group)).toEqual(display);
+    expect(
+      cache.readWorkbenchDisplay(
+        'owner',
+        group,
+        selected.display.savedAt + cache.WORKBENCH_CACHE_TTL_MS,
+      ),
+    ).toBeUndefined();
+    expect(
+      cache.readWorkbenchDisplay('owner', group, selected.display.savedAt - 1),
+    ).toBeUndefined();
+    expect(cache.readWorkbenchDisplay('owner', { ...group, version: 5 })).toBeUndefined();
+    expect(cache.readWorkbenchDisplay('owner', { ...group, role: 'guest' })).toBeUndefined();
+    expect(
+      cache.readWorkbenchDisplay('owner', { ...group, role: 'administrator' }),
+    ).toBeUndefined();
+    expect(cache.readWorkbenchDisplay('other', group)).toBeUndefined();
+    expect(cache.readWorkbenchDisplay('owner', { ...group, id: 'other' })).toBeUndefined();
+    cache.writeStoredWorkbenchGroupId('owner', 'other');
+    cache.rememberWorkbenchDisplay('owner', group, display);
+    expect(cache.readStoredWorkbenchGroupId('owner')).toBe('other');
+    cache.writeStoredWorkbenchGroupId('owner', group.id);
+    cache.rememberWorkbenchDisplay('owner', { ...group, role: 'guest' }, display);
+    expect(storage.get(cache.WORKBENCH_GROUP_STORAGE_KEY)).not.toHaveProperty('display');
+    cache.rememberWorkbenchDisplay('owner', group, display);
+    cache.clearWorkbenchGroupCaches('owner', group.id);
+    expect(cache.readWorkbenchDisplay('owner', group)).toBeUndefined();
+  });
+
   it('persists one group contact snapshot and hydrates every cached month without a calendar request', async () => {
     const cache = await import('../src/platform/workbench-read.ts');
     const calendar = structuredClone(calendarApiGoldenResponse);

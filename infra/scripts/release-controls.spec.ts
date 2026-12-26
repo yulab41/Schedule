@@ -233,6 +233,22 @@ describe('release control installation and backward compatibility', () => {
   });
 });
 
+describe('production interactive services', () => {
+  it.each(['api', 'web'])(
+    'keeps the %s working set out of swap within its memory budget',
+    async (service) => {
+      const compose = await readFile(
+        fileURLToPath(new URL('../docker/compose.prod.yml', import.meta.url)),
+        'utf8',
+      );
+      const section = compose.split(`\n  ${service}:\n`)[1]?.split(/\n {2}\S/u)[0];
+      const memory = section?.match(/^ {4}mem_limit: (\d+m)$/mu)?.[1];
+      expect(memory).toBe(service === 'api' ? '768m' : '128m');
+      expect(section?.match(/^ {4}memswap_limit: (\d+m)$/mu)?.[1]).toBe(memory);
+    },
+  );
+});
+
 describe('production directory query-plan control', () => {
   it('wires one startup-only global plan value through production compose with legacy default', async () => {
     const compose = await readFile(

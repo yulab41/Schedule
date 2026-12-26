@@ -302,6 +302,102 @@ describe('MINI calendar incremental sync', () => {
     expect(instance.calendar.members[0].mobilePhone).toBe('13800138000');
   });
 
+  it('renews an old visible month only after the ledger confirms it and leaves offscreen months alone', async () => {
+    const storage = warmStorage(VISIBLE_WINDOW, holidayYear(2026, []));
+    const oldTime = Date.now() - 2 * DAY;
+    for (const month of VISIBLE_WINDOW) storage.get(MONTH_PREFIX + month).savedAt = oldTime;
+    storage.set(CURSOR_KEY, { lastSeq: 5, revision: 5, savedAt: oldTime });
+    let ledger;
+    const instance = await startWorkbench(
+      createRequest((options) => {
+        if (!options.url.includes('/calendar-changes')) return false;
+        ledger = options;
+        return true;
+      }),
+      storage,
+    );
+    await vi.waitFor(() => expect(ledger).toBeDefined());
+    expect(instance.data.state).toBe('loading');
+    expect(storage.get(MONTH_PREFIX + '2026-09').savedAt).toBe(oldTime);
+    const validationStart = Date.now();
+    ledger.success({ statusCode: 200, data: changes(5, false, [holidayVersion(2026, 1)]) });
+    await vi.waitFor(() => expect(instance.data.state).toBe('ready'));
+    const renewedAt = storage.get(MONTH_PREFIX + '2026-09').savedAt;
+    expect(renewedAt).toBeGreaterThanOrEqual(validationStart);
+    expect(renewedAt).toBeLessThanOrEqual(Date.now());
+    expect(storage.get(MONTH_PREFIX + '2026-11').savedAt).toBe(oldTime);
+    instance.onHide.call(instance);
+  });
+
+  it('finishes initial validation and reminder when week view is selected with the ledger pending', async () => {
+    const storage = warmStorage(VISIBLE_WINDOW, holidayYear(2026, []));
+    storage.set(CURSOR_KEY, { lastSeq: 5, revision: 5, savedAt: Date.now() });
+    let ledger;
+    let checks = 0;
+    const instance = await startWorkbench(
+      createRequest((options) => {
+        if (options.url.endsWith('/auth/password/status')) {
+          checks += 1;
+          options.success({
+            statusCode: 200,
+            data: { hasPassword: true, mustChangePassword: false },
+          });
+          return true;
+        }
+        if (!options.url.includes('/calendar-changes')) return false;
+        ledger = options;
+        return true;
+      }),
+      storage,
+    );
+    instance.onReady.call(instance);
+    await vi.waitFor(() => expect(ledger).toBeDefined());
+    instance.handleViewChange.call(instance, { currentTarget: { dataset: { view: 'week' } } });
+    ledger.success({ statusCode: 200, data: changes(5, false, [holidayVersion(2026, 1)]) });
+    await vi.waitFor(() => expect(instance.data.workspaceReady.calendar).toBe(true));
+    expect(instance.data.viewMode).toBe('week');
+    expect(checks).toBe(1);
+    expect(instance._calendarStreamKey).toBe(OWNER_ID + ':' + GROUP_ID);
+    instance.onHide.call(instance);
+  });
+
+  it('keeps a live subscription when switching to week while adjacent months are in flight', async () => {
+    let held;
+    const page = await startWorkbench(
+      createRequest((options) => {
+        if (readBusinessMonth(options.url) === '2026-06') {
+          held = options;
+          return true;
+        }
+        return false;
+      }),
+      createStorage(),
+    );
+    await vi.waitFor(() => expect(held).toBeDefined());
+    expect(page.data.workspaceReady.calendar).toBe(true);
+    page.handleViewChange.call(page, { currentTarget: { dataset: { view: 'week' } } });
+    held.success({ statusCode: 200, data: calendar('2026-06') });
+    await vi.waitFor(() => expect(page._calendarStreamKey).toBe(OWNER_ID + ':' + GROUP_ID));
+    page.onHide.call(page);
+  });
+
+  it('does not paint the previous in-memory window after a day in the background', async () => {
+    let holdGroups = false;
+    const page = await startWorkbench(
+      createRequest((options) => holdGroups && options.url.endsWith('/groups')),
+      createStorage(),
+    );
+    page.onShow.call(page);
+    await vi.waitFor(() => expect(page.data.workspaceReady.calendar).toBe(true));
+    page.onHide.call(page);
+    holdGroups = true;
+    vi.setSystemTime(new Date(Date.now() + DAY + 1));
+    page.onShow.call(page);
+    expect(page.calendar).toBeUndefined();
+    expect(page.data.state).toBe('loading');
+    page.onHide.call(page);
+  });
+
   it('invalidates a changed off-screen month before advancing the shared cursor', async () => {
     const storage = warmStorage([...VISIBLE_WINDOW, '2026-01'], holidayYear(2026, []));
     storage.set(CURSOR_KEY, { lastSeq: 5, revision: 5, savedAt: Date.now() });

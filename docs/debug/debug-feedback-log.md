@@ -2,6 +2,11 @@
 
 本文件只记录当前轮次的变更、验证和状态；详细历史以 Git 提交为准。
 
+## 2026-12-26 OPEN-01–04 首次打开排班
+
+- `git log -S` / blame 引入点为 `7470efb1` 窗口预读、`e94a54ca` 偏好等待、`c7f93d48` 提醒、`9e3a966c` 群快照、`9fdf659a` 周切换、`87e77058` 用户边界、`ebcea83e` 实时订阅与 `c97879d2` 内存预算。生产与 Node 证据见[轮次记录](../audit/workbench-first-open-20261226.md)。
+- 同账号有效快照仅预览当前窗口，后台继续在线核对。先红后绿覆盖姓名、失权、提醒、过期、周视图竞争与容器交换上限。早期节假日回归修正和导出超时隔离结果均留存。定向 119 及 49 项通过，未涉及 Web 核心。应用检查点 `perf(startup): show verified calendar previews and prevent API swap stalls`，待生产和同构建真机复测。
+
 ## 2026-12-06 小程序登录与排班加载 PERF-20261206-01
 
 - `git log -S`/`git blame` 定位 `52e9e1f4` 单项 CLI、`c45c54b5` 常驻容器逐项启动及 `a5de1931` 第四项作业。生产 `79e19f83` 只读采样确认后台进程带来的 CPU 峰值。多接口同时变慢且有样本落在作业外。[轮次证据](../audit/mini-startup-server-latency-20261206.md)

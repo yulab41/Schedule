@@ -282,6 +282,7 @@ describe('P6-A workbench runtime coordination', () => {
     pendingGroups.success({ data: [groupSummary()], statusCode: 200 });
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(instance.data.currentGroupId).toBe('');
+    expect(storage.has('schedule.wechat.workbench.groups.v2:account-b')).toBe(false);
     expect(instance.data.detailExpansion.expanded).toEqual({});
   });
 
@@ -1136,11 +1137,19 @@ describe('P6-A workbench runtime coordination', () => {
     await import('../src/pages/workbench/index.ts');
     const instance = createPageInstance(definition);
     instance.requestOwnerId = 'previous-account';
+    instance.data.currentGroupId = 'previous-group';
+    instance.data.canManageScheduleTools = true;
+    instance.data.groups = [{ ...groupSummary(), id: 'previous-group', role: 'owner' }];
+    instance.data.directoryPermissionContextReady = true;
     instance.calendar = calendar(activeMonth);
     instance.holidays = holidayApiGoldenResponse;
     definition.onShow.call(instance);
     expect(instance.calendar).toBeUndefined();
     expect(instance.data.selectedDetails).toEqual([]);
+    expect(instance.data.currentGroupId).toBe('');
+    expect(instance.data.groups).toEqual([]);
+    expect(instance.data.canManageScheduleTools).toBe(false);
+    expect(instance.data.directoryPermissionContextReady).toBe(false);
   });
 
   it.each(['2026-09-07', '2026-08-31'])(
@@ -1287,6 +1296,286 @@ describe('P6-A workbench runtime coordination', () => {
         .filter((day) => day.isSelected)
         .map((day) => day.businessDate),
     ).toEqual(['2026-09-09']);
+  });
+
+  it('shows the last validated month names before the group response and keeps them during refresh', async () => {
+    const groupId = '00000000-0000-4000-8000-000000000001';
+    const shiftId = '00000000-0000-4000-8000-000000000002';
+    const group = { ...groupSummary(), id: groupId };
+    const storage = createStorage();
+    const reads = [];
+    let pendingGroups;
+    let pendingPreferences;
+    let refreshing = false;
+    const prefs = {
+      canManageGroupDefaults: false,
+      effectiveMonthShiftTypeId: shiftId,
+      effectiveView: 'month',
+      groupDefaultMonthShiftTypeId: shiftId,
+      groupDefaultView: 'month',
+      groupId,
+      memberDefaultMonthShiftTypeId: null,
+      memberDefaultView: null,
+      membershipId: groupId,
+    };
+    const request = vi.fn((options) => {
+      if (options.url.endsWith('/groups')) {
+        if (refreshing) pendingGroups = options;
+        else options.success({ statusCode: 200, data: [group] });
+        return;
+      }
+      if (options.url.endsWith('/calendar-preferences')) {
+        if (refreshing) pendingPreferences = options;
+        else options.success({ statusCode: 200, data: prefs });
+        return;
+      }
+      if (options.url.includes('/calendar-changes')) return;
+      const month = readBusinessMonth(options.url);
+      if (month) {
+        const assignment = calendarApiGoldenResponse.assignments[0];
+        return options.success({
+          statusCode: 200,
+          data: {
+            ...calendar(month),
+            groupId,
+            assignments: [
+              { ...assignment, actualMemberName: '甲', businessDate: month + '-12' },
+              {
+                ...assignment,
+                id: 'second',
+                shiftTypeId: shiftId,
+                actualMemberName: '乙',
+                businessDate: month + '-12',
+              },
+            ],
+          },
+        });
+      }
+      options.success({ statusCode: 200, data: holidayApiGoldenResponse });
+    });
+    const runtime = createWx(storage, request);
+    vi.spyOn(runtime, 'getStorageSync').mockImplementation((key) => {
+      if (key.includes('workbench.cache.v2:')) reads.push(key);
+      return storage.get(key);
+    });
+    vi.stubGlobal('wx', runtime);
+    await import('../src/pages/workbench/index.ts');
+    await enableTestClientCapabilities();
+    const first = createPageInstance(definition);
+    definition.onLoad.call(first);
+    await vi.waitFor(() => expect(first.monthResources.size).toBe(7));
+    definition.onHide.call(first);
+
+    refreshing = true;
+    reads.length = 0;
+    const second = createPageInstance(definition);
+    const activePerson = () =>
+      second.data.monthPanels
+        .flatMap((p) => p.cells)
+        .find((c) => c.businessDate === activeMonth + '-12')?.person;
+    definition.onLoad.call(second);
+    await vi.waitFor(() => expect(pendingGroups).toBeDefined());
+    expect(activePerson()).toBe('乙');
+    expect(reads).toHaveLength(1);
+    expect(second.data.directoryPermissionContextReady).toBe(false);
+    expect(second.data.currentGroupId).toBe('');
+    expect(second.data.offlineNotice).toContain('核对');
+
+    pendingGroups.success({ statusCode: 200, data: [group] });
+    await vi.waitFor(() => expect(pendingPreferences).toBeDefined());
+    expect(activePerson()).toBe('乙');
+    expect(reads.length).toBeLessThanOrEqual(8);
+    pendingPreferences.success({
+      statusCode: 200,
+      data: { ...prefs, groupDefaultMonthShiftTypeId: null },
+    });
+    await vi.waitFor(() => expect(activePerson()).toBe('甲'));
+  });
+
+  it.each(['other-owner', 'expired', 'guest', 'revoked', 'account-changed'])(
+    'prevents a startup snapshot from outliving its authorization (%s)',
+    async (scenario) => {
+      const now = Date.now();
+      const group = groupSummary();
+      if (scenario === 'guest') group.role = 'guest';
+      const key = 'schedule.wechat.workbench.cache.v2:user-1:group-1:' + activeMonth;
+      const storage = createStorage({
+        [key]: {
+          savedAt: scenario === 'expired' ? now - DAY : now,
+          calendar: calendar(activeMonth),
+          holidayYear: Number(activeMonth.slice(0, 4)),
+        },
+        'schedule.wechat.workbench.current-group': {
+          ownerId: scenario === 'other-owner' ? 'user-2' : 'user-1',
+          groupId: group.id,
+          display: {
+            savedAt: now,
+            role: group.role,
+            version: group.version,
+            monthShiftTypeId: null,
+            view: 'list',
+          },
+        },
+        'schedule.wechat.workbench.groups.v2:user-1': { groups: [group], savedAt: now },
+      });
+      let pending;
+      vi.stubGlobal(
+        'wx',
+        createWx(storage, (request) => {
+          if (request.url.endsWith('/groups')) pending = request;
+        }),
+      );
+      await import('../src/pages/workbench/index.ts');
+      await enableTestClientCapabilities();
+      const instance = createPageInstance(definition);
+      definition.onLoad.call(instance);
+      await vi.waitFor(() => expect(pending).toBeDefined());
+      if (scenario === 'revoked' || scenario === 'account-changed') {
+        expect(instance.data.viewMode).toBe('list');
+        expect(instance.calendar).toBeDefined();
+        if (scenario === 'account-changed') {
+          const session = storage.get('schedule.wechat.session');
+          storage.set('schedule.wechat.session', {
+            ...session,
+            profile: { ...session.profile, id: 'other' },
+          });
+        }
+        pending.success({ statusCode: 403, data: { code: 'FORBIDDEN' } });
+        await vi.waitFor(() => expect(instance.calendar).toBeUndefined());
+        expect(instance.data.listPanels).toEqual([]);
+        if (scenario === 'revoked') expect(storage.has(key)).toBe(false);
+      } else {
+        expect(instance.calendar).toBeUndefined();
+        expect(instance.data.state).toBe('loading');
+      }
+    },
+  );
+
+  it.each([401, 403])(
+    'clears the visible schedule after a delayed adjacent month denial (%s)',
+    async (statusCode) => {
+      const storage = createStorage();
+      const session = storage.get('schedule.wechat.session');
+      storage.set('schedule.wechat.session', { ...session, authMethod: 'password' });
+      let held;
+      const request = vi.fn((options) => {
+        if (options.url.endsWith('/groups'))
+          return options.success({ statusCode: 200, data: [{ ...groupSummary(), role: 'owner' }] });
+        const month = readBusinessMonth(options.url);
+        if (month && month !== activeMonth && !held) {
+          held = options;
+          return;
+        }
+        options.success({
+          statusCode: 200,
+          data: month ? calendar(month) : holidayApiGoldenResponse,
+        });
+      });
+      vi.stubGlobal('wx', createWx(storage, request));
+      await import('../src/pages/workbench/index.ts');
+      await enableTestClientCapabilities();
+      const instance = createPageInstance(definition);
+      definition.onLoad.call(instance);
+      await vi.waitFor(() => expect(held).toBeDefined());
+      expect(instance.data.canManageScheduleTools).toBe(true);
+      held.success({
+        statusCode,
+        data: { code: statusCode === 401 ? 'AUTHENTICATION_REQUIRED' : 'FORBIDDEN' },
+      });
+      await vi.waitFor(() => expect(instance.data.state).toBe('error'));
+      expect(instance.calendar).toBeUndefined();
+      expect(instance.data.canManageScheduleTools).toBe(false);
+      expect(instance.data.currentGroupId).toBe('');
+      expect(instance.data.canReLogin).toBe(statusCode === 401);
+    },
+  );
+
+  it('keeps foreground role revalidation when leaving week view before groups return', async () => {
+    let pending;
+    let resumed = false;
+    const request = vi.fn((options) => {
+      if (options.url.endsWith('/groups')) {
+        if (resumed) pending = options;
+        else options.success({ statusCode: 200, data: [{ ...groupSummary(), role: 'owner' }] });
+        return;
+      }
+      const month = readBusinessMonth(options.url);
+      options.success({
+        statusCode: 200,
+        data: month ? calendar(month) : holidayApiGoldenResponse,
+      });
+    });
+    vi.stubGlobal('wx', createWx(createStorage(), request));
+    await import('../src/pages/workbench/index.ts');
+    await enableTestClientCapabilities();
+    const page = createPageInstance(definition);
+    definition.onLoad.call(page);
+    definition.onShow.call(page);
+    await vi.waitFor(() => expect(page.data.workspaceReady.calendar).toBe(true));
+    definition.handleViewChange.call(page, { currentTarget: { dataset: { view: 'week' } } });
+    definition.onHide.call(page);
+    resumed = true;
+    definition.onShow.call(page);
+    await vi.waitFor(() => expect(pending).toBeDefined());
+    definition.handleViewChange.call(page, { currentTarget: { dataset: { view: 'month' } } });
+    pending.success({ statusCode: 200, data: [groupSummary()] });
+    await vi.waitFor(() => expect(page.data.canManageScheduleTools).toBe(false));
+    expect(page.data.currentGroupRoleKind).toBe('member');
+  });
+
+  it('offers a new login when the session expires while the group list is pending', async () => {
+    const storage = createStorage();
+    let pending;
+    vi.stubGlobal(
+      'wx',
+      createWx(storage, (request) => {
+        if (request.url.endsWith('/groups')) pending = request;
+      }),
+    );
+    await import('../src/pages/workbench/index.ts');
+    await enableTestClientCapabilities();
+    const instance = createPageInstance(definition);
+    definition.onLoad.call(instance);
+    await vi.waitFor(() => expect(pending).toBeDefined());
+    storage.delete('schedule.wechat.session');
+    pending.success({ statusCode: 401, data: { code: 'AUTHENTICATION_REQUIRED' } });
+    await vi.waitFor(() => expect(instance.data.state).toBe('error'));
+    expect(instance.data.canReLogin).toBe(true);
+    expect(instance.data.currentGroupId).toBe('');
+  });
+
+  it('lets the active month finish before starting the password reminder request', async () => {
+    let groups;
+    const request = vi.fn((options) => {
+      if (options.url.endsWith('/groups')) {
+        groups = options;
+        return;
+      }
+      if (options.url.endsWith('/auth/password/status')) {
+        return options.success({
+          statusCode: 200,
+          data: { hasPassword: true, mustChangePassword: false },
+        });
+      }
+      const month = readBusinessMonth(options.url);
+      options.success({
+        statusCode: 200,
+        data: month ? calendar(month) : holidayApiGoldenResponse,
+      });
+    });
+    vi.stubGlobal('wx', createWx(createStorage(), request));
+    await import('../src/pages/workbench/index.ts');
+    await enableTestClientCapabilities();
+    const page = createPageInstance(definition);
+    definition.onLoad.call(page);
+    definition.onReady.call(page);
+    await vi.waitFor(() => expect(groups).toBeDefined());
+    const reminders = () =>
+      request.mock.calls.filter(([o]) => o.url.endsWith('/auth/password/status'));
+    expect(reminders()).toHaveLength(0);
+    groups.success({ statusCode: 200, data: [groupSummary()] });
+    await vi.waitFor(() => expect(reminders()).toHaveLength(1));
+    expect(page.data.state).toBe('ready');
   });
 
   it('cold-starts from the same-owner 24-hour snapshot when every network read fails', async () => {

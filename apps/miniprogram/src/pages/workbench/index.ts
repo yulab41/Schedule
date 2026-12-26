@@ -61,6 +61,7 @@ import {
   canUseWorkbenchOfflineFallback,
   clearWorkbenchGroupCaches,
   clearWorkbenchCalendarCache,
+  confirmWorkbenchMonth,
   createWorkbenchReadClient,
   invalidateWorkbenchMonths,
   loadActiveThenAdjacent,
@@ -68,8 +69,11 @@ import {
   readPersistentHolidayVersion,
   readWorkbenchCalendarCursor,
   readWorkbenchCache,
+  readWorkbenchDisplay,
   readWorkbenchGroupSnapshot,
   readStoredWorkbenchGroupId,
+  rememberWorkbenchDisplay,
+  WORKBENCH_CACHE_TTL_MS,
   writeWorkbenchCalendarCursor,
   writeStoredWorkbenchGroupId,
   writeWorkbenchCache,
@@ -167,6 +171,7 @@ interface FilterOption {
 
 interface MonthReadResult {
   readonly context: string;
+  readonly savedAt?: number;
   readonly calendar: CalendarReadModel;
   readonly holidays: HolidayReadModel;
   readonly offline: boolean;
@@ -280,6 +285,9 @@ interface WorkbenchPageInstance {
   _weekLayoutHeight: number;
   _calendarPreferenceSerial: number;
   _calendarViewInitialized: boolean;
+  _reminderPending?: boolean;
+  _openingWindowSerial?: number | undefined;
+  _calendarExpiresAt?: number | undefined;
   _groupMonthShiftTypeId: string | null | undefined;
   _dutyTimer: ReturnType<typeof setTimeout> | undefined;
   _businessDate: string;
@@ -545,8 +553,9 @@ Page({
 
   onReady(this: WorkbenchPageInstance): void {
     accountSecurity.initialize.call(this);
+    this._reminderPending = true;
     this.setData({ accountSecurityReady: true }, () => {
-      void accountSecurity.checkReminder.call(this);
+      checkReminderAfterLoad(this);
     });
   },
 
@@ -557,7 +566,12 @@ Page({
 
   onShow(this: WorkbenchPageInstance): void {
     this.isVisible = true;
-    if (this.requestOwnerId !== getStoredWechatProfile()?.id) resetCalendarContext(this, true);
+    if (
+      this.requestOwnerId !== getStoredWechatProfile()?.id ||
+      (this._calendarExpiresAt !== undefined && Date.now() >= this._calendarExpiresAt)
+    ) {
+      clearWorkbenchAccess(this);
+    }
     this.setData({ shiftCardExpansion: reconcileShiftCardExpansion(undefined, [], []) });
     refreshView(this);
     syncBusinessDate(this);
@@ -694,7 +708,8 @@ Page({
     if (view !== 'month' && view !== 'week' && view !== 'list') return;
     this._calendarViewInitialized = true;
     const nextView = view as WorkbenchView;
-    if (nextView === this.data.viewMode) return;
+    const previousView = this.data.viewMode;
+    if (nextView === previousView) return;
     this.setData({ shiftCardExpansion: reconcileShiftCardExpansion(undefined, [], []) });
     const nextWeekStart =
       nextView === 'week' ? getWeekStartDate(this.data.selectedDate) : this.data.weekStart;
@@ -724,7 +739,7 @@ Page({
       weekStart: nextWeekStart,
       weekSwiperCurrent: 1,
     });
-    if (nextView === 'week') void refreshWorkbenchWindow(this);
+    if (nextView === 'week' || previousView === 'week') void refreshWorkbenchWindow(this);
   },
 
   handleShiftCardToggle(this: WorkbenchPageInstance, event: TapEvent): void {
@@ -1437,20 +1452,23 @@ async function loadWorkbench(
   recordWorkspaceRequest(page, 'calendar');
   const requestSerial = page.requestSerial + 1;
   page.requestSerial = requestSerial;
+  page._openingWindowSerial = requestSerial;
   try {
     await awaitWechatSessionRecovery();
     if (!page.isVisible || page.requestSerial !== requestSerial) return;
   } catch (error) {
-    if (page.isVisible && page.requestSerial === requestSerial)
+    if (page.isVisible && page.requestSerial === requestSerial) {
+      page._openingWindowSerial = undefined;
       page.setData({
         canReLogin: false,
         state: 'error',
         errorMessage: getIdentityErrorMessage(error),
       });
+    }
     return;
   }
   const ownerId = getStoredWechatProfile()?.id;
-  if (page.requestOwnerId !== ownerId) resetCalendarContext(page, true);
+  if (page.requestOwnerId !== ownerId) clearWorkbenchAccess(page);
   page.requestOwnerId = ownerId;
   const hasLoadedData = page.calendar !== undefined && page.holidays !== undefined;
   page.setData({
@@ -1458,28 +1476,26 @@ async function loadWorkbench(
     errorMessage: '',
     state: hasLoadedData ? page.data.state : 'loading',
   });
-  // The group id is persisted locally, so the first frame can already be the
-  // cached calendar instead of a loading placeholder while /groups resolves.
-  if (ownerId !== undefined && page.monthResources.size === 0) {
-    const preRenderedGroupId = readStoredWorkbenchGroupId(ownerId);
-    if (preRenderedGroupId !== undefined) {
-      applyCachedMonthWindow(
-        page,
-        ownerId,
-        preRenderedGroupId,
-        getRequestedMonths(page.data.viewMode, page.data.businessMonth, page.data.weekStart),
-      );
-    }
-  }
   try {
     if (ownerId === undefined) {
       throw { code: 'AUTH_REQUIRED', status: 401 };
     }
     let groups: readonly GroupSummary[];
     let groupSnapshotOffline = false;
+    const preview =
+      page.data.currentGroupId === '' && !hasLoadedData
+        ? previewStoredCalendar(page, ownerId)
+        : undefined;
     try {
-      groups = await client.listGroups();
+      groups = await client.listGroups(() => isCurrentRequest(page, requestSerial));
     } catch (error) {
+      if (
+        isCurrentRequest(page, requestSerial) &&
+        [401, 403].includes(getErrorStatus(error) ?? 0)
+      ) {
+        const stored = readStoredWorkbenchGroupId(ownerId);
+        if (stored) clearWorkbenchGroupCaches(ownerId, stored);
+      }
       if (!canUseWorkbenchOfflineFallback(error)) throw error;
       const cachedGroups = readWorkbenchGroupSnapshot(ownerId);
       if (cachedGroups === undefined) throw error;
@@ -1524,7 +1540,13 @@ async function loadWorkbench(
       hasPlatformToolAccess(page),
     );
     if (groupChanged) {
-      resetCalendarContext(page, true);
+      if (
+        preview?.id !== selectedGroup.id ||
+        preview.role !== selectedGroup.role ||
+        preview.version !== selectedGroup.version
+      ) {
+        resetCalendarContext(page, true);
+      }
       page.notificationRequestSerial += 1;
       invalidateShiftEventRequest(page);
       page.setData({
@@ -1538,7 +1560,8 @@ async function loadWorkbench(
         notificationUnreadCount: 0,
         ...emptyShiftEventDataPatch(),
       });
-      writeStoredWorkbenchGroupId(ownerId, selectedGroup.id);
+      if (preview?.id !== selectedGroup.id || selectedGroup.role === 'guest')
+        writeStoredWorkbenchGroupId(ownerId, selectedGroup.id);
     }
     page.setData({
       canManageScheduleTools: toolAccess.manualSchedule,
@@ -1581,13 +1604,18 @@ async function loadWorkbench(
       page.data.businessMonth,
       page.data.weekStart,
     );
-    if (selectedGroup.role !== 'guest') {
-      applyCachedMonthWindow(page, ownerId, selectedGroup.id, requestedMonths);
-    }
+    page._openingWindowSerial = requestSerial;
     const plan =
       selectedGroup.role === 'guest'
         ? UNAVAILABLE_CALENDAR_WINDOW_PLAN
-        : await planCalendarWindow(page, ownerId, selectedGroup.id, requestedMonths, requestSerial);
+        : await planCalendarWindow(
+            page,
+            ownerId,
+            selectedGroup.id,
+            requestedMonths,
+            requestSerial,
+            applyCachedMonthWindow(page, ownerId, selectedGroup.id, requestedMonths),
+          );
     if (!isCurrentRequest(page, requestSerial)) return;
     const monthReadOptions = (businessMonth: string) => ({
       forceRefresh: options.forceRefresh === true && !plan.freshMonths.has(businessMonth),
@@ -1603,8 +1631,24 @@ async function loadWorkbench(
         ...monthReadOptions(businessMonth),
       }),
     );
-    const activeResult = await staged.active;
+    let activeResult = await staged.active;
     if (!isCurrentRequest(page, requestSerial)) return;
+    if (
+      !groupSnapshotOffline &&
+      plan.freshMonths.has(activeMonth) &&
+      !activeResult.offline &&
+      activeResult.savedAt !== undefined
+    ) {
+      const verifiedAt = Date.now();
+      confirmWorkbenchMonth(
+        ownerId,
+        selectedGroup.id,
+        activeMonth,
+        activeResult.savedAt,
+        verifiedAt,
+      );
+      activeResult = { ...activeResult, savedAt: verifiedAt };
+    }
     if (!applyMonthWindow(page, [activeResult], requestedMonths)) {
       throw new Error('Calendar month data is unavailable.');
     }
@@ -1639,64 +1683,117 @@ async function loadWorkbench(
       })),
       page.data.filterShiftTypeIds,
     );
-    setCalendarData(
-      page,
-      {
-        ...createViewPatch(page),
-        canReLogin: false,
-        filterMemberOptions,
-        filterMemberSummary: getFilterSummary(
+    const firstPaint = new Promise<void>((resolve) =>
+      setCalendarData(
+        page,
+        createChangedViewPatch(page, {
+          ...createViewPatch(page),
+          canReLogin: false,
           filterMemberOptions,
-          page.data.filterMembershipIds,
-          '全部成员',
-        ),
-        filterRoleOptions,
-        filterRoleSummary: getFilterSummary(filterRoleOptions, page.data.filterRoleIds, '全部岗位'),
-        filterShiftTypeOptions,
-        filterShiftTypeSummary: getFilterSummary(
+          filterMemberSummary: getFilterSummary(
+            filterMemberOptions,
+            page.data.filterMembershipIds,
+            '全部成员',
+          ),
+          filterRoleOptions,
+          filterRoleSummary: getFilterSummary(
+            filterRoleOptions,
+            page.data.filterRoleIds,
+            '全部岗位',
+          ),
           filterShiftTypeOptions,
-          page.data.filterShiftTypeIds,
-          '全部班种',
-        ),
-        offlineNotice:
-          groupSnapshotOffline || activeResult.offline
-            ? '离线只读 · 显示最近一次成功读取的排班'
-            : '',
-        state: groupSnapshotOffline || activeResult.offline ? 'offline' : 'ready',
-      },
-      () => {
-        completeCoreReadyProbe(page);
-        flushPendingScrollTarget(page);
-        if (groupChanged && page.isVisible) {
-          startNotificationPolling(page);
-        }
-      },
+          filterShiftTypeSummary: getFilterSummary(
+            filterShiftTypeOptions,
+            page.data.filterShiftTypeIds,
+            '全部班种',
+          ),
+          offlineNotice:
+            groupSnapshotOffline || activeResult.offline
+              ? '离线只读 · 显示最近一次成功读取的排班'
+              : '',
+          state: groupSnapshotOffline || activeResult.offline ? 'offline' : 'ready',
+        }),
+        () => {
+          resolve();
+          if (!isCurrentRequest(page, requestSerial)) return;
+          page._openingWindowSerial = undefined;
+          completeCoreReadyProbe(page);
+          flushPendingScrollTarget(page);
+          if (groupChanged && page.isVisible) {
+            startNotificationPolling(page);
+          }
+        },
+      ),
     );
-    void staged.adjacent
-      .then((adjacentResults) => {
+    void Promise.all([firstPaint, staged.adjacent])
+      .then(([, adjacentResults]) => {
         if (!isCurrentRequest(page, requestSerial) || adjacentResults.length === 0) return;
         if (!applyMonthWindow(page, adjacentResults, requestedMonths)) return;
         commitCursor([activeResult, ...adjacentResults]);
-        setCalendarData(page, createViewPatch(page));
+        const patch = createChangedViewPatch(page, createViewPatch(page));
+        if (Object.keys(patch).length > 0) setCalendarData(page, patch);
       })
       .catch((error: unknown) => failClosedAfterBackgroundRead(page, requestSerial, error))
       .finally(() => {
-        if (isCurrentRequest(page, requestSerial)) startCalendarStream(page);
+        reconcileWorkbenchOwner(page, requestSerial);
+        if (!isCurrentRequest(page, requestSerial)) return;
+        if (page.data.state !== 'ready' && page.data.state !== 'offline') return;
+        startCalendarStream(page);
+        const visible = getRequestedMonths(
+          page.data.viewMode,
+          page.data.businessMonth,
+          page.data.weekStart,
+        );
+        if (visible.some((month) => !requestedMonths.includes(month)))
+          void refreshWorkbenchWindow(page);
       });
   } catch (error) {
     if (!isCurrentRequest(page, requestSerial)) return;
-    resetCalendarContext(page);
+    if ([401, 403].includes(getErrorStatus(error) ?? 0)) clearWorkbenchAccess(page);
+    else resetCalendarContext(page);
     const message = getReadErrorMessage(error);
     page.setData({
       canReLogin: isAuthRequired(error),
       errorMessage: message,
       state: 'error',
     });
+  } finally {
+    reconcileWorkbenchOwner(page, requestSerial);
   }
+}
+
+function reconcileWorkbenchOwner(page: WorkbenchPageInstance, requestSerial: number): void {
+  if (!page.isVisible || page.requestSerial !== requestSerial) return;
+  const ownerId = getStoredWechatProfile()?.id;
+  if (page.requestOwnerId === ownerId) return;
+  page.requestSerial += 1;
+  clearWorkbenchAccess(page);
+  if (ownerId === undefined) {
+    page.setData({
+      state: 'error',
+      canReLogin: true,
+      errorMessage: '登录状态已失效，请重新登录。',
+    });
+  } else {
+    void loadWorkbenchWithCapability(page);
+  }
+}
+
+function checkReminderAfterLoad(page: WorkbenchPageInstance): void {
+  if (!page._reminderPending || !page.isVisible || !page.data.accountSecurityReady) return;
+  if (
+    !page.data.workspaceReady.calendar &&
+    page.data.state !== 'empty' &&
+    page.data.state !== 'error'
+  )
+    return;
+  page._reminderPending = false;
+  void accountSecurity.checkReminder.call(page);
 }
 
 function completeCoreReadyProbe(page: WorkbenchPageInstance): void {
   startPrimaryWorkspacePreload(page);
+  checkReminderAfterLoad(page);
   const coreMeasurement = page._performanceProbe?.complete('core-ready');
   const foregroundMeasurement = page._performanceProbe?.complete('foreground-ready');
   const measurement = coreMeasurement ?? foregroundMeasurement;
@@ -1717,6 +1814,7 @@ async function loadWorkbenchWithCapability(
   options: { readonly forceRefresh?: boolean } = {},
 ): Promise<void> {
   const intentSerial = page.requestSerial;
+  page._openingWindowSerial = intentSerial;
   try {
     await requireClientCapability('core');
     if (!page.isVisible || page.requestSerial !== intentSerial) return;
@@ -1725,6 +1823,8 @@ async function loadWorkbenchWithCapability(
   } catch (error) {
     if (page.isVisible && page.requestSerial === intentSerial)
       setWorkbenchCapabilityError(page, error);
+  } finally {
+    checkReminderAfterLoad(page);
   }
 }
 
@@ -1998,27 +2098,56 @@ const UNAVAILABLE_CALENDAR_WINDOW_PLAN: CalendarWindowPlan = {
   holidayVersions: new Map<number, number>(),
 };
 
-/**
- * Paints the window from the persisted cache before any network round trip.
- *
- * This is what makes a cold start or a foreground return feel instant: the
- * cached months are already on screen while the incremental validation (and any
- * real refresh) happens behind them.
- */
+// A preview has no active group or tool permissions until /groups confirms them.
+function previewStoredCalendar(
+  page: WorkbenchPageInstance,
+  ownerId: string,
+): GroupSummary | undefined {
+  const groupId = readStoredWorkbenchGroupId(ownerId);
+  if (!groupId) return undefined;
+  const group = readWorkbenchGroupSnapshot(ownerId)?.find((entry) => entry.id === groupId);
+  if (!group) return undefined;
+  const display = readWorkbenchDisplay(ownerId, group);
+  if (!display) return undefined;
+  const view = page._calendarViewInitialized ? page.data.viewMode : display.view;
+  const months =
+    view === 'week' ? getWeekBusinessMonths(page.data.weekStart) : [page.data.businessMonth];
+  const now = Date.now();
+  const visible: MonthReadResult[] = [];
+  for (const month of months) {
+    const entry = readWorkbenchCache(ownerId, groupId, month, now, { ignoreAge: true });
+    if (!entry || now - entry.savedAt >= WORKBENCH_CACHE_TTL_MS) return undefined;
+    visible.push({ ...entry, context: calendarContext(page), offline: false, prerendered: true });
+  }
+  if (!applyMonthWindow(page, visible, months)) return undefined;
+  page._groupMonthShiftTypeId = display.monthShiftTypeId;
+  setCalendarData(page, {
+    ...createViewPatch(page, page.data, false, view, group.name),
+    viewMode: view,
+    state: 'ready',
+    offlineNotice: '正在核对最新排班',
+  });
+  return group;
+}
+
 function applyCachedMonthWindow(
   page: WorkbenchPageInstance,
   ownerId: string,
   groupId: string,
   requestedMonths: readonly string[],
-): boolean {
-  if (page.data.currentGroupRoleKind === 'guest' || groupId === '') return false;
+): ReadonlySet<string> {
+  const available = new Set<string>();
+  if (page.data.currentGroupRoleKind === 'guest' || groupId === '') return available;
   const context = calendarContext(page);
   const cached: MonthReadResult[] = [];
+  const now = Date.now();
   for (const businessMonth of requestedMonths) {
-    const entry = readWorkbenchCache(ownerId, groupId, businessMonth, Date.now(), {
+    const entry = readWorkbenchCache(ownerId, groupId, businessMonth, now, {
       ignoreAge: true,
     });
     if (entry !== undefined) {
+      available.add(businessMonth);
+      if (now - entry.savedAt >= WORKBENCH_CACHE_TTL_MS) continue;
       cached.push({
         ...entry,
         context,
@@ -2027,10 +2156,14 @@ function applyCachedMonthWindow(
       });
     }
   }
-  if (cached.length === 0) return false;
-  if (!applyMonthWindow(page, cached, requestedMonths)) return false;
-  applyChangedViewPatch(page, { ...createViewPatch(page), state: 'ready' });
-  return true;
+  const activeMonth = getActiveBusinessMonth(page);
+  if (
+    cached.some((item) => item.calendar.businessMonth === activeMonth) &&
+    applyMonthWindow(page, cached, requestedMonths)
+  ) {
+    applyChangedViewPatch(page, { ...createViewPatch(page), state: 'ready' });
+  }
+  return available;
 }
 
 /**
@@ -2046,15 +2179,18 @@ async function planCalendarWindow(
   groupId: string,
   requestedMonths: readonly string[],
   requestSerial: number,
+  loadedMonths?: ReadonlySet<string>,
 ): Promise<CalendarWindowPlan> {
   const stored = readWorkbenchCalendarCursor(ownerId, groupId);
-  const cachedMonths = new Set(
-    requestedMonths.filter(
-      (businessMonth) =>
-        readWorkbenchCache(ownerId, groupId, businessMonth, Date.now(), { ignoreAge: true }) !==
-        undefined,
-    ),
-  );
+  const cachedMonths =
+    loadedMonths ??
+    new Set(
+      requestedMonths.filter(
+        (businessMonth) =>
+          readWorkbenchCache(ownerId, groupId, businessMonth, Date.now(), { ignoreAge: true }) !==
+          undefined,
+      ),
+    );
   // A completely cold window has nothing to validate. Read its authoritative
   // payloads immediately; leave the cursor untouched so the next warm read
   // still validates every intervening change. Keep annual holiday validation
@@ -2286,6 +2422,7 @@ async function readMonth(
     context,
     holidays,
     offline,
+    savedAt: Date.now(),
   });
 }
 
@@ -2317,6 +2454,9 @@ async function refreshWorkbenchWindow(
 ): Promise<void> {
   const groupId = page.data.currentGroupId;
   if (groupId === '') return;
+  // The first validation owns readiness and the subscription. Its completion
+  // reconciles the visible window if the user moved to another period.
+  if (page._openingWindowSerial === page.requestSerial) return;
   const requestedMonths = getRequestedMonths(
     page.data.viewMode,
     page.data.businessMonth,
@@ -2378,18 +2518,16 @@ async function refreshWorkbenchWindow(
         applyChangedViewPatch(page, createViewPatch(page));
       })
       .catch((error: unknown) => failClosedAfterBackgroundRead(page, requestSerial, error));
+    if (isCurrentRequest(page, requestSerial)) startCalendarStream(page);
   } catch (error) {
     if (!isCurrentRequest(page, requestSerial)) return;
     if (options.validate === true && canUseWorkbenchOfflineFallback(error)) {
       page.setData({ offlineNotice: '离线只读 · 显示最近一次成功读取的排班', state: 'offline' });
       return;
     }
-    resetCalendarContext(page);
-    page.setData({
-      canReLogin: isAuthRequired(error),
-      errorMessage: getReadErrorMessage(error),
-      state: 'error',
-    });
+    failClosedAfterBackgroundRead(page, requestSerial, error);
+  } finally {
+    reconcileWorkbenchOwner(page, requestSerial);
   }
 }
 
@@ -2413,6 +2551,7 @@ function applyMonthWindow(
     page.data.viewMode === 'week' ? page.data.weekStart.slice(0, 7) : page.data.businessMonth;
   const activeResult = merged.get(activeMonth) ?? monthResults[0];
   if (activeResult === undefined) return false;
+  page._calendarExpiresAt = (activeResult.savedAt ?? Date.now()) + WORKBENCH_CACHE_TTL_MS;
   const loadedResults = [...page.monthResources.values()];
   page.calendar = {
     ...activeResult.calendar,
@@ -2547,10 +2686,19 @@ async function loadCalendarPreferences(
     page._groupMonthShiftTypeId = preferences.groupDefaultMonthShiftTypeId;
     const view =
       'effectiveView' in preferences ? preferences.effectiveView : preferences.groupDefaultView;
+    if (!guest && owner !== undefined && (view === 'month' || view === 'week' || view === 'list')) {
+      const selected = page.data.groups.find((group) => group.id === groupId);
+      if (selected)
+        rememberWorkbenchDisplay(owner, selected, {
+          view,
+          monthShiftTypeId: preferences.groupDefaultMonthShiftTypeId,
+        });
+    }
     if (
       !page._calendarViewInitialized &&
       (view === 'month' || view === 'week' || view === 'list')
     ) {
+      const expandWeek = page.data.viewMode === 'week' && view !== 'week';
       page._calendarViewInitialized = true;
       const period = {
         businessMonth: page.data.businessMonth,
@@ -2562,6 +2710,7 @@ async function loadCalendarPreferences(
         viewMode: view,
         weekStart: period.weekStart,
       });
+      if (expandWeek && page.data.workspaceReady.calendar) void refreshWorkbenchWindow(page);
       return;
     }
     refreshView(page);
@@ -2621,6 +2770,7 @@ function createViewPatch(
   period: Pick<WorkbenchPageData, 'businessMonth' | 'selectedDate' | 'weekStart'> = page.data,
   selectionOnly = false,
   viewScope: WorkbenchView = page.data.viewMode,
+  groupName = page.data.currentGroupName,
 ): Partial<WorkbenchPageData> {
   if (page.calendar === undefined || page.holidays === undefined) return {};
   const filters: WorkbenchFilters = {
@@ -2639,7 +2789,7 @@ function createViewPatch(
     getTodayBusinessDate(),
     {
       view: selectionOnly ? 'details' : viewScope,
-      nursePreset: isNurseCalendarGroup(page.data.currentGroupName),
+      nursePreset: isNurseCalendarGroup(groupName),
       effectiveMonthShiftTypeId: page._groupMonthShiftTypeId ?? null,
       monthPreferencePending: page._groupMonthShiftTypeId === undefined,
     },
@@ -3306,7 +3456,30 @@ function calendarContext(page: WorkbenchPageInstance): string {
   ]);
 }
 
+function clearWorkbenchAccess(page: WorkbenchPageInstance): void {
+  resetCalendarContext(page, true);
+  stopNotificationPolling(page);
+  page.notificationRequestSerial += 1;
+  page.platformAccessCheck = undefined;
+  page.setData({
+    currentGroupId: '',
+    currentGroupName: '正在读取群组',
+    currentGroupRole: '',
+    currentGroupRoleKind: 'member',
+    currentGroupIsDeveloperAdmin: false,
+    currentGroupVersion: 0,
+    groups: [],
+    directoryPermissionContextReady: false,
+    canManageScheduleTools: false,
+    canOpenGroupSettings: false,
+    toolAccess: createWorkbenchToolAccess(undefined, getClientCapabilitySnapshot()),
+    workflowPanelsMounted: false,
+  });
+}
+
 function resetCalendarContext(page: WorkbenchPageInstance, resetView = false): void {
+  page._openingWindowSerial = undefined;
+  page._calendarExpiresAt = undefined;
   stopDeferredListRendering(page);
   stopCalendarStream(page);
   page._weekLayoutSignature = '';
@@ -3386,8 +3559,10 @@ function failClosedAfterBackgroundRead(
   requestSerial: number,
   error: unknown,
 ): void {
+  reconcileWorkbenchOwner(page, requestSerial);
   if (!isCurrentRequest(page, requestSerial)) return;
-  resetCalendarContext(page);
+  if ([401, 403].includes(getErrorStatus(error) ?? 0)) clearWorkbenchAccess(page);
+  else resetCalendarContext(page);
   page.setData({
     canReLogin: isAuthRequired(error),
     errorMessage: getReadErrorMessage(error),
