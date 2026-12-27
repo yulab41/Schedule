@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import process from 'node:process';
+import { clearTimeout, setTimeout } from 'node:timers';
+import { fileURLToPath, URL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -23,6 +25,16 @@ fs.appendFileSync(dir+'/probes.log',(version??'health')+'\\n');
 const mode=process.env.FAULT, changed=list.includes('2.0.0');
 if(!version){if(mode==='health'&&changed)process.exit(22); console.log('{}');process.exit(0);}
 const supported=list.includes(version)||(mode==='old-still-accepted'&&changed&&version==='1.0.0');
+if(changed && ((mode==='refused'||mode==='permanent') && version==='2.0.0' ||
+                mode==='framing' && !supported)){
+  const file=dir+'/transport-errors';
+  const failures=fs.existsSync(file)?fs.readFileSync(file,'utf8').length:0;
+  if(mode==='permanent'||failures<2){
+    fs.appendFileSync(file,'x');
+    process.stdout.write('partial');
+    process.exit(mode==='framing'?16:7);
+  }
+}
 if(a.includes('-w')){process.stdout.write(supported?'200':'426');process.exit(0);}
 if(!supported)process.exit(22);
 const names={global:'GLOBAL',core:'CORE',workflows:'WORKFLOWS',organization:'ORGANIZATION',insights:'INSIGHTS',externalMessages:'EXTERNAL_MESSAGES',guest:'GUEST'};
@@ -157,6 +169,30 @@ describe('exact version retirement control (real Bash, synthetic system and netw
     },
     30000,
   );
+  it.each(['refused', 'framing'])(
+    'retries a transient %s during policy probes without another recreate',
+    async (fault) => {
+      const f = fixture();
+      const result = await execute(f, ['ensure', current], fault);
+      expect(result.status, result.stderr).toBe(0);
+      expect(readFileSync(path.join(f.dir, 'transport-errors'), 'utf8')).toBe('xx');
+      expect(readFileSync(path.join(f.dir, 'docker.log'), 'utf8').trim()).toBe('recreate');
+      expect(readFileSync(path.join(f.dir, 'running.env'), 'utf8')).toBe(
+        f.env.replace(`=${old}\n`, `=${old},${current}\n`),
+      );
+    },
+    30000,
+  );
+
+  it('bounds a permanent transport failure and restores the previous policy', async () => {
+    const f = fixture();
+    const result = await execute(f, ['ensure', current], 'permanent');
+    expect(result.status).not.toBe(0);
+    expect(readFileSync(path.join(f.dir, 'transport-errors'), 'utf8')).toBe('xxx');
+    expect(readFileSync(path.join(f.dir, 'running.env'), 'utf8')).toBe(f.env);
+    expect(readFileSync(path.join(f.dir, 'deploy/.env.production'), 'utf8')).toBe(f.env);
+  }, 30000);
+
   it('ensures add-only, replaces exactly without changing legacy, and verifies idempotently', async () => {
     const f = fixture();
     let r = await execute(f, ['ensure', current]);

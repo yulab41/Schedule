@@ -109,6 +109,27 @@ wait_for_health() {
   fail "API 健康检查超时。"
 }
 
+# Only read-only loopback probes may retry a transient transport failure.
+# Keep each attempt separate so a partial response cannot contaminate a retry.
+read_capability_probe() {
+  local attempt response status
+  for attempt in 1 2 3; do
+    if response="$(curl "$@")"; then
+      printf '%s' "$response"
+      return 0
+    else
+      status=$?
+    fi
+    case "$status" in
+      7|16|28|35|52|55|56) ;;
+      *) return "$status" ;;
+    esac
+    if [ "$attempt" -eq 3 ]; then return "$status"; fi
+    echo "[client-version] 本机连接中断（curl $status），${attempt} 秒后重试读取。" >&2
+    sleep "$attempt"
+  done
+}
+
 probe_version() {
   local version="$1"
   local response global core workflows organization insights external_messages guest
@@ -119,9 +140,9 @@ probe_version() {
   insights="$(env_value MINIPROGRAM_CAPABILITY_INSIGHTS_ENABLED)"
   external_messages="$(env_value MINIPROGRAM_CAPABILITY_EXTERNAL_MESSAGES_ENABLED)"
   guest="$(env_value MINIPROGRAM_CAPABILITY_GUEST_ENABLED)"
-  response="$(curl -kfsS --max-time 5 --get --resolve "${DOMAIN}:443:127.0.0.1" \
+  response="$(read_capability_probe -kfsS --max-time 5 --get --resolve "${DOMAIN}:443:127.0.0.1" \
     --data-urlencode 'platform=miniprogram' --data-urlencode "version=$version" \
-    "https://${DOMAIN}/api/client-capabilities")"
+    "https://${DOMAIN}/api/client-capabilities")" || return 1
 
   printf '%s' "$response" | compose exec -T api node -e '
     let input = "";
@@ -169,18 +190,18 @@ probe_unknown_version() {
   local supported unknown status
   supported="$(env_value MINIPROGRAM_SUPPORTED_CLIENT_VERSIONS)"
   unknown="$(choose_unknown_version "$supported")"
-  status="$(curl -ksS --max-time 5 --get -o /dev/null -w '%{http_code}' \
+  status="$(read_capability_probe -ksS --max-time 5 --get -o /dev/null -w '%{http_code}' \
     --resolve "${DOMAIN}:443:127.0.0.1" --data-urlencode 'platform=miniprogram' \
     --data-urlencode "version=$unknown" \
-    "https://${DOMAIN}/api/client-capabilities" || true)"
+    "https://${DOMAIN}/api/client-capabilities")" || return 1
   [ "$status" = "426" ] || fail "未知版本拒绝探针失败（HTTP ${status:-000}）。"
 }
 
 probe_retired_version() {
   local version="$1" status
-  status="$(curl -sS --max-time 5 --get -o /dev/null -w '%{http_code}' \
+  status="$(read_capability_probe -sS --max-time 5 --get -o /dev/null -w '%{http_code}' \
     --resolve "${DOMAIN}:443:127.0.0.1" --data-urlencode 'platform=miniprogram' \
-    --data-urlencode "version=$version" "https://${DOMAIN}/api/client-capabilities" || true)"
+    --data-urlencode "version=$version" "https://${DOMAIN}/api/client-capabilities")" || return 1
   [ "$status" = "426" ] || fail "停用版本拒绝探针失败（HTTP ${status:-000}）。"
 }
 
