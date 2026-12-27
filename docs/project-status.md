@@ -1,9 +1,10 @@
 # Project Status
 
-## 当前批次：小程序排班与通讯录缓存
+## 当前批次：排班与通讯录缓存体验版 237 已放行，待用户复核
 
 - [CACHE-01–03](audit/directory-calendar-cache-20261227.md) 从 `c5ddc2eb` 独占 general-4 复用依赖。切群和历史月份优先展示有效排班，按变更核对。通讯录仅保存筛选层级，收藏和常用在线并行查询。175 项定向通过。应用检查点 `perf(miniprogram): reuse calendar months and directory filters across visits`。
-- 应用 `6d5ae5ea` 已推送。格式、类型、lint、图标、构建和包审计通过。分项复跑 `pnpm miniprogram:test` 1435 通过/23 跳过，`pnpm test` 83 及 1479 通过/509 跳过。工作台证明检查点 `chore(release): refresh workbench cache proof` 经血缘审计与 29 项定向验证。下一任务为上传干净体验版，按授权只增加该版本白名单并验证后停止。无应用部署、提审或正式发布，手机端体验待复核。
+- 应用 `6d5ae5ea`、工作台证明 `d1db1024` 已推送。格式、类型、lint、图标、构建、包审计、血缘和 29 项发布验证通过。分项复跑 `pnpm miniprogram:test` 1435 通过/23 跳过，`pnpm test` 83 及 1479 通过/509 跳过。
+- 体验版 `0.1.0-p10.20261227.237@d1db102` 已上传并按授权只增放行，原 126 个版本均保留。独立白名单重试及完整生产核验通过，服务仍为 `0693be1b`、schema 73，无部署或数据库备份。收口 `docs(audit): record calendar cache trial 237 and verification`。下一任务为同构建小米 14 复测切群翻月、再次打开与通讯录。停止于交付记录，无提审或正式发布。
 
 ## 上一批次：登录与首次打开排班
 
