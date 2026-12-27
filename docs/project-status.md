@@ -3,7 +3,7 @@
 ## 当前批次：小程序排班与通讯录缓存
 
 - [CACHE-01–03](audit/directory-calendar-cache-20261227.md) 从 `c5ddc2eb` 独占 general-4 复用依赖。切群和历史月份优先展示有效排班，按变更核对。通讯录仅保存筛选层级，收藏和常用在线并行查询。175 项定向通过。应用检查点 `perf(miniprogram): reuse calendar months and directory filters across visits`。
-- 格式、类型、lint、图标、构建和包审计通过。分项复跑 `pnpm miniprogram:test` 1435 通过/23 跳过，`pnpm test` 83 及 1479 通过/509 跳过。下一任务为核对工作台血缘并上传干净体验版，按本轮授权只增加该版本白名单并验证后停止。无应用部署、提审或正式发布，手机端体验待复核。
+- 应用 `6d5ae5ea` 已推送。格式、类型、lint、图标、构建和包审计通过。分项复跑 `pnpm miniprogram:test` 1435 通过/23 跳过，`pnpm test` 83 及 1479 通过/509 跳过。工作台证明检查点 `chore(release): refresh workbench cache proof` 经血缘审计与 29 项定向验证。下一任务为上传干净体验版，按授权只增加该版本白名单并验证后停止。无应用部署、提审或正式发布，手机端体验待复核。
 
 ## 上一批次：登录与首次打开排班
 
