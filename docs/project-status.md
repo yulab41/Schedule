@@ -1,10 +1,13 @@
 # Project Status
 
-## 当前批次：排班与通讯录缓存体验版 237 已放行，待用户复核
+## 当前批次：小程序与服务器性能和稳定性复查
 
-- [CACHE-01–03](audit/directory-calendar-cache-20261227.md) 从 `c5ddc2eb` 独占 general-4 复用依赖。切群和历史月份优先展示有效排班，按变更核对。通讯录仅保存筛选层级，收藏和常用在线并行查询。175 项定向通过。应用检查点 `perf(miniprogram): reuse calendar months and directory filters across visits`。
-- 应用 `6d5ae5ea`、工作台证明 `d1db1024` 已推送。格式、类型、lint、图标、构建、包审计、血缘和 29 项发布验证通过。分项复跑 `pnpm miniprogram:test` 1435 通过/23 跳过，`pnpm test` 83 及 1479 通过/509 跳过。
-- 体验版 `0.1.0-p10.20261227.237@d1db102` 已上传并按授权只增放行，原 126 个版本均保留。独立白名单重试及完整生产核验通过，服务仍为 `0693be1b`、schema 73，无部署或数据库备份。收口 `docs(audit): record calendar cache trial 237 and verification`。下一任务为同构建小米 14 复测切群翻月、再次打开与通讯录。停止于交付记录，无提审或正式发布。
+- [STABLE-01–04](audit/performance-stability-20261227.md) 从 `5e19e008` 复查生产 `0693be1b` 和体验版 .237。独占 general-4，依赖复用。修复通讯录重复搜索计数、冷搜索不能翻页、旧角标轮询和通知分页覆盖已读。隔离 MySQL 等定向 58 项、小程序 194 项及通知 38 项通过。检查点 `fix(perf): avoid duplicate directory scans and stale mini program requests`。
+- `pnpm verify` 通过，根 1479、Codex 83，最终 Mini 1442 通过/23 跳过，生产构建、包审计和 CI dry-run 通过。下一任务为更新工作台证明、冻结上传候选。已授权核对现场前驱、备份、部署、体验版只增放行与验证。停止于交付记录，手机体验待用户复核，不提审。
+
+## 上一批次：排班与通讯录缓存
+
+- [缓存记录](audit/directory-calendar-cache-20261227.md) 应用 `6d5ae5ea`、工作台证明 `d1db1024`、交付 `5e19e008` 已推送，体验版 .237 上传放行。当轮生产 `0693be1b`，schema 73，127 个版本受支持。
 
 ## 上一批次：登录与首次打开排班
 

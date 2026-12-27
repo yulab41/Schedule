@@ -629,6 +629,88 @@ describe('notification parity controller', () => {
     expect(page.data.notifications).toEqual([]);
   });
 
+  it.each(['one', 'all'])(
+    'keeps the next page consistent after marking %s read during pagination',
+    async (action) => {
+      mocks.listNotifications.mockReset().mockResolvedValueOnce({
+        nextCursor: 'cursor-1',
+        notifications: [notification('first', false)],
+        unreadCount: 2,
+      });
+      const definition = await definitionFor('notifications');
+      const page = pageFor(definition, 'notifications', true);
+      definition.lifetimes.attached.call(page);
+      await vi.waitFor(() => expect(page.data.state).toBe('ready'));
+      let stale;
+      mocks.listNotifications.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            stale = resolve;
+          }),
+      );
+      const count = action === 'all' ? 0 : 1;
+      mocks.listNotifications.mockResolvedValueOnce({
+        nextCursor: undefined,
+        notifications: [notification('next', action === 'all')],
+        unreadCount: count,
+      });
+      definition.methods.handleLoadMore.call(page);
+      await vi.waitFor(() => expect(stale).toBeDefined());
+      if (action === 'all') definition.methods.handleMarkAllRead.call(page);
+      else
+        definition.methods.handleMarkRead.call(page, {
+          currentTarget: { dataset: { id: 'first' } },
+        });
+      await vi.waitFor(() => expect(page.data.notifications[0].isRead).toBe(true));
+      stale({
+        nextCursor: undefined,
+        notifications: [notification('next', false)],
+        unreadCount: 2,
+      });
+      await vi.waitFor(() => expect(page.data.loadingMore).toBe(false));
+      await flushPromises();
+      expect(page.data.unreadCount).toBe(count);
+      expect(page.data.notifications.map(({ isRead }) => isRead)).toEqual([true, action === 'all']);
+      expect(page.triggerEvent).toHaveBeenLastCalledWith('unreadchanged', { unreadCount: count });
+      expect(mocks.listNotifications).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it('queues just one next page until the read operation settles', async () => {
+    mocks.listNotifications.mockReset().mockResolvedValueOnce({
+      nextCursor: 'cursor-1',
+      notifications: [notification('first', false)],
+      unreadCount: 2,
+    });
+    const definition = await definitionFor('notifications');
+    const page = pageFor(definition, 'notifications', true);
+    definition.lifetimes.attached.call(page);
+    await vi.waitFor(() => expect(page.data.state).toBe('ready'));
+    let mark;
+    mocks.markAllNotificationsRead.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          mark = resolve;
+        }),
+    );
+    mocks.listNotifications.mockResolvedValueOnce({
+      nextCursor: undefined,
+      notifications: [notification('next', true)],
+      unreadCount: 0,
+    });
+    definition.methods.handleMarkAllRead.call(page);
+    await vi.waitFor(() => expect(mark).toBeDefined());
+    definition.methods.handleLoadMore.call(page);
+    definition.methods.handleLoadMore.call(page);
+    await flushPromises();
+    expect(mocks.listNotifications).toHaveBeenCalledTimes(1);
+    mark({ count: 2 });
+    await vi.waitFor(() => expect(page.data.notifications).toHaveLength(2));
+    expect(page.data.loadingMore).toBe(false);
+    expect(mocks.listNotifications).toHaveBeenCalledTimes(2);
+    expect(page.data.unreadCount).toBe(0);
+  });
+
   it('ignores a stale load-more response after switching groups', async () => {
     mocks.listNotifications.mockResolvedValueOnce({
       nextCursor: 'cursor-1',

@@ -1248,6 +1248,32 @@ describe('P10 native directory controller', () => {
     },
   );
 
+  it.each(['early', 'late'])(
+    'continues a cold search when its first page arrives %s relative to facets',
+    async (order) => {
+      deferFacetRequests = true;
+      deferNextListRequest = order === 'late';
+      const panel = createPageInstance(definition, runtimeProperties());
+      definition.lifetimes.attached.call(panel);
+      await vi.waitFor(() => expect(deferredFacetRequests).toHaveLength(2));
+      definition.methods.handleSearchInput.call(panel, { detail: { value: '病案' } });
+      definition.methods.handleSearch.call(panel);
+      await vi.waitFor(() => expect(listRequests()).toHaveLength(1));
+      if (order === 'early')
+        await vi.waitFor(() => expect(panel.data.internalPane.hasMore).toBe(true));
+      for (const request of deferredFacetRequests)
+        request.success({ data: facets(), statusCode: 200 });
+      await vi.waitFor(() => expect(panel.data.internalPane.facetsLoading).toBe(false));
+      if (order === 'late') deferredListRequest.success({ data: page(false), statusCode: 200 });
+      await vi.waitFor(() => expect(panel.data.internalPane.hasMore).toBe(true));
+      definition.methods.handleLoadMore.call(panel);
+      await vi.waitFor(() => expect(listRequests()).toHaveLength(2));
+      expect(lastRequest().url).toContain('cursor=cursor-1');
+      await vi.waitFor(() => expect(panel.data.internalPane.hasMore).toBe(false));
+      expect(panel.data.internalPane.entries.length).toBeGreaterThan(1);
+    },
+  );
+
   it('builds only the active sheet and releases all option nodes when it closes', async () => {
     const page = createPageInstance(definition, runtimeProperties());
     definition.lifetimes.attached.call(page);

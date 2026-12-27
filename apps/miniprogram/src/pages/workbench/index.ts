@@ -293,6 +293,7 @@ interface WorkbenchPageInstance {
   _businessDate: string;
   _businessDateTimer: ReturnType<typeof setTimeout> | undefined;
   _notificationPollTimer: unknown;
+  _notificationPollGeneration: number;
   _performanceDiagnosticsEnabled: boolean;
   _performanceProbe: NativePerformanceProbe | undefined;
   data: WorkbenchPageData;
@@ -524,6 +525,7 @@ Page({
   shiftEventAssignment: undefined,
   shiftEventRequestSerial: 0,
   _notificationPollTimer: undefined,
+  _notificationPollGeneration: 0,
   _performanceDiagnosticsEnabled: false,
   _performanceProbe: undefined,
   _businessDate: today,
@@ -1194,6 +1196,8 @@ Page({
     event: NotificationUnreadChangedEvent,
   ): void {
     if (!Number.isInteger(event.detail.unreadCount) || event.detail.unreadCount < 0) return;
+    // A response started before the user read a notification is now stale.
+    this.notificationRequestSerial += 1;
     this.setData({ notificationUnreadCount: event.detail.unreadCount });
   },
 
@@ -1395,13 +1399,19 @@ function startCalendarStream(page: WorkbenchPageInstance): void {
 
 function scheduleNotificationPoll(page: WorkbenchPageInstance): void {
   if (!page.isVisible || page.data.currentGroupRoleKind === 'guest') return;
+  const generation = page._notificationPollGeneration;
   page._notificationPollTimer = setTimeout(() => {
+    if (generation !== page._notificationPollGeneration) return;
     page._notificationPollTimer = undefined;
-    void refreshNotificationUnreadCount(page).finally(() => scheduleNotificationPoll(page));
+    void refreshNotificationUnreadCount(page).finally(() => {
+      if (generation === page._notificationPollGeneration) scheduleNotificationPoll(page);
+    });
   }, NOTIFICATION_POLL_INTERVAL_MS);
 }
 
 function stopNotificationPolling(page: WorkbenchPageInstance): void {
+  // A poll may still be waiting for the network after its timer fired.
+  page._notificationPollGeneration += 1;
   if (page._notificationPollTimer === undefined) return;
   clearTimeout(page._notificationPollTimer);
   page._notificationPollTimer = undefined;

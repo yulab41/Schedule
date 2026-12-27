@@ -401,6 +401,49 @@ describeWithDatabase('internal directory routes', () => {
     expect(malformed.statusCode).toBe(400);
   });
 
+  it('counts a candidate first page in one scan and preserves totals on subsequent pages', async () => {
+    const candidate = createApp({
+      authPort: createFakeAuthPort(directoryAuthTokens),
+      databaseClient: client,
+      directoryQueryPlan: 'candidate',
+      logger: false,
+    });
+    const request = (instance: typeof app, query: string) =>
+      instance.inject({
+        method: 'GET',
+        headers: {
+          authorization: 'Bearer diagnostics-target-token',
+          'x-schedule-client-platform': 'miniprogram',
+          'x-schedule-directory-diagnostics': 'v1',
+        },
+        url: `/groups/${groupId}/directory?${query}`,
+      });
+    try {
+      const first = await request(candidate, 'q=jzk&pageSize=1');
+      expect(first.statusCode).toBe(200);
+      expect(first.json().totalCount).toBe(2);
+      expect(first.headers['server-timing']).toContain('directory_plan;desc="candidate"');
+      expect(first.headers['server-timing']).not.toContain('count;dur=');
+      const continuation = await request(
+        candidate,
+        'q=jzk&pageSize=1&cursor=' + encodeURIComponent(first.json().nextCursor),
+      );
+      expect(continuation.json().totalCount).toBe(2);
+      expect(continuation.json().entries[0].id).not.toBe(first.json().entries[0].id);
+      expect(continuation.json().nextCursor).toBeUndefined();
+      for (const instance of [app, candidate]) {
+        const complete = await request(instance, 'q=jzk&pageSize=2');
+        expect(complete.json().totalCount).toBe(2);
+        expect(complete.headers['server-timing']).not.toContain('count;dur=');
+        const empty = await request(instance, 'q=unmatched-term');
+        expect(empty.json()).toEqual({ entries: [], totalCount: 0 });
+        expect(empty.headers['server-timing']).not.toContain('count;dur=');
+      }
+    } finally {
+      await candidate.close();
+    }
+  });
+
   it('keeps legacy and candidate results identical across routing, roles, and cursor handoffs', async () => {
     const candidateApp = createApp({
       authPort: createFakeAuthPort(directoryAuthTokens),

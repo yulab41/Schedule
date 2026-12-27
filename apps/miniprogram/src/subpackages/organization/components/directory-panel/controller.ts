@@ -195,6 +195,7 @@ interface DirectoryModeRuntime {
   completedBaseQueryKey: string | undefined;
   contextSerial: number;
   currentBaseQueryKey: string | undefined;
+  currentQueryVersion: string | undefined;
   facets: DirectoryFacetSnapshot | undefined;
   facetsConfirmed: boolean;
   filterAdjustmentMessage: string;
@@ -612,6 +613,7 @@ function createModeRuntime(groupId = ''): DirectoryModeRuntime {
     completedBaseQueryKey: undefined,
     contextSerial: 0,
     currentBaseQueryKey: undefined,
+    currentQueryVersion: undefined,
     facets: undefined,
     facetsConfirmed: false,
     filterAdjustmentMessage: '',
@@ -1649,7 +1651,8 @@ function search(
     publishedBatchConfirmed: runtime.facetsConfirmed,
     searchQuery: pane.searchQuery,
   });
-  const identity = createQueryIdentity(page, kind, runtime, pane.searchQuery);
+  const version = runtime.facets?.publishedImportVersion;
+  const identity = createQueryIdentity(page, kind, runtime, pane.searchQuery, version);
   const pageRequestKey = createPageRequestKey(identity.baseQueryKey);
   if (!force) {
     const inFlight = runtime.inFlightPages.get(pageRequestKey);
@@ -1678,6 +1681,7 @@ function search(
   }
   runtime.querySerial += 1;
   runtime.currentBaseQueryKey = identity.baseQueryKey;
+  runtime.currentQueryVersion = version;
   runtime.completedBaseQueryKey = undefined;
   runtime.inFlightPages.delete(pageRequestKey);
   runtime.loadedPageKeys.clear();
@@ -1732,7 +1736,15 @@ function loadMore(page: DirectoryPageInstance, kind: DirectoryKind, force = fals
     if (inFlight !== undefined) return inFlight;
     if (runtime.loadedPageKeys.has(pageRequestKey)) return Promise.resolve();
   } else runtime.inFlightPages.delete(pageRequestKey);
-  const identity = createQueryIdentity(page, kind, runtime, pane.searchQuery);
+  // A cold search may start before the hierarchy arrives. Its cursor belongs
+  // to that first page, while the current account, role and filters must match.
+  const identity = createQueryIdentity(
+    page,
+    kind,
+    runtime,
+    pane.searchQuery,
+    runtime.currentQueryVersion,
+  );
   if (identity.baseQueryKey !== baseQueryKey) return Promise.resolve();
   setPaneData(page, kind, {
     canRefreshFromStart: false,
@@ -1755,13 +1767,13 @@ function createQueryIdentity(
   kind: DirectoryKind,
   runtime: DirectoryModeRuntime,
   searchQuery: string,
+  version: string | undefined,
 ): DirectoryQueryIdentity {
   const accountId = getStoredWechatProfile()?.id ?? 'account-unknown';
   const permissionReady =
     page.properties.permissionContextReady === true &&
     typeof page.properties.groupRole === 'string' &&
     page.properties.groupRole.length > 0;
-  const version = runtime.facets?.publishedImportVersion;
   const contextKey = createContextKey({
     accountId,
     directoryKind: kind,

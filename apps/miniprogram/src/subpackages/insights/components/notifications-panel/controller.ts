@@ -413,7 +413,7 @@ async function loadNotifications(page: NotificationsPageInstance): Promise<void>
         unreadCount: result.unreadCount,
         unreadCountLabel: `${result.unreadCount} 未读`,
       },
-      () => emitUnreadChanged(page, result.unreadCount),
+      () => emitUnreadChanged(page, requestSerial, groupId, result.unreadCount),
     );
   } catch (error) {
     if (!isNotificationRequestCurrent(page, requestSerial, groupId)) return;
@@ -1027,15 +1027,22 @@ async function reauthorizeWechatKind(
   }
 }
 
-async function loadMore(page: NotificationsPageInstance): Promise<void> {
+async function loadMore(page: NotificationsPageInstance, resume = false): Promise<void> {
   initializeRuntimeState(page);
   const cursor = page._nextCursor;
   const groupId = page.data.groupId;
-  if (cursor === undefined || page.data.loadingMore || groupId.length === 0) return;
+  if (cursor === undefined || (page.data.loadingMore && !resume) || groupId.length === 0) return;
+  // While a read receipt is being saved, keep one pending request for the
+  // same cursor. A page fetched before that write may have stale unread rows.
+  if (page.data.actionBusyId !== '') {
+    page.setData({ loadingMore: true });
+    return;
+  }
   const requestSerial = page._requestSerial;
-  page.setData({ loadingMore: true, errorMessage: '' });
+  if (!resume) page.setData({ loadingMore: true, errorMessage: '' });
   try {
     await requireClientCapability('insights');
+    if (!isNotificationRequestCurrent(page, requestSerial, groupId)) return;
     const result = await page._actionsClient.listNotifications({
       groupId,
       cursor,
@@ -1055,7 +1062,7 @@ async function loadMore(page: NotificationsPageInstance): Promise<void> {
         unreadCount: result.unreadCount,
         unreadCountLabel: `${result.unreadCount} 未读`,
       },
-      () => emitUnreadChanged(page, result.unreadCount),
+      () => emitUnreadChanged(page, requestSerial, groupId, result.unreadCount),
     );
   } catch (error) {
     if (!isNotificationRequestCurrent(page, requestSerial, groupId)) return;
@@ -1073,11 +1080,12 @@ async function loadMore(page: NotificationsPageInstance): Promise<void> {
 async function markRead(page: NotificationsPageInstance, id: string): Promise<void> {
   if (page.data.actionBusyId.length > 0) return;
   initializeRuntimeState(page);
-  const requestSerial = page._requestSerial;
+  const requestSerial = ++page._requestSerial;
   const groupId = page.data.groupId;
   page.setData({ actionBusyId: id, errorMessage: '' });
   try {
     await requireClientCapability('insights');
+    if (!isNotificationRequestCurrent(page, requestSerial, groupId)) return;
     await page._actionsClient.markNotificationRead(id);
     if (!isNotificationRequestCurrent(page, requestSerial, groupId)) return;
     const wasUnread = page.data.notifications.some((item) => item.id === id && !item.isRead);
@@ -1091,7 +1099,7 @@ async function markRead(page: NotificationsPageInstance, id: string): Promise<vo
         unreadCount,
         unreadCountLabel: `${unreadCount} 未读`,
       },
-      () => emitUnreadChanged(page, unreadCount),
+      () => emitUnreadChanged(page, requestSerial, groupId, unreadCount),
     );
   } catch (error) {
     if (!isNotificationRequestCurrent(page, requestSerial, groupId)) return;
@@ -1103,17 +1111,21 @@ async function markRead(page: NotificationsPageInstance, id: string): Promise<vo
       actionBusyId: '',
       errorMessage: toUserMessage(error, '通知状态暂时无法更新，请重试。'),
     });
+  } finally {
+    if (page.data.loadingMore && isNotificationRequestCurrent(page, requestSerial, groupId))
+      void loadMore(page, true);
   }
 }
 
 async function markAllRead(page: NotificationsPageInstance): Promise<void> {
   if (page.data.actionBusyId.length > 0) return;
   initializeRuntimeState(page);
-  const requestSerial = page._requestSerial;
+  const requestSerial = ++page._requestSerial;
   const groupId = page.data.groupId;
   page.setData({ actionBusyId: 'all', errorMessage: '' });
   try {
     await requireClientCapability('insights');
+    if (!isNotificationRequestCurrent(page, requestSerial, groupId)) return;
     await page._actionsClient.markAllNotificationsRead(groupId);
     if (!isNotificationRequestCurrent(page, requestSerial, groupId)) return;
     page.setData(
@@ -1123,7 +1135,7 @@ async function markAllRead(page: NotificationsPageInstance): Promise<void> {
         unreadCount: 0,
         unreadCountLabel: '0 未读',
       },
-      () => emitUnreadChanged(page, 0),
+      () => emitUnreadChanged(page, requestSerial, groupId, 0),
     );
   } catch (error) {
     if (!isNotificationRequestCurrent(page, requestSerial, groupId)) return;
@@ -1135,6 +1147,9 @@ async function markAllRead(page: NotificationsPageInstance): Promise<void> {
       actionBusyId: '',
       errorMessage: toUserMessage(error, '通知状态暂时无法更新，请重试。'),
     });
+  } finally {
+    if (page.data.loadingMore && isNotificationRequestCurrent(page, requestSerial, groupId))
+      void loadMore(page, true);
   }
 }
 
@@ -1150,7 +1165,17 @@ function toNotificationCard(notification: NotificationRecord): NotificationCard 
   };
 }
 
-function emitUnreadChanged(page: NotificationsPageInstance, unreadCount: number): void {
+function emitUnreadChanged(
+  page: NotificationsPageInstance,
+  requestSerial: number,
+  groupId: string,
+  unreadCount: number,
+): void {
+  if (
+    !isNotificationRequestCurrent(page, requestSerial, groupId) ||
+    page.data.unreadCount !== unreadCount
+  )
+    return;
   page.triggerEvent?.('unreadchanged', { unreadCount });
 }
 

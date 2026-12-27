@@ -84,6 +84,7 @@ interface DirectoryFacetRow {
 }
 
 interface CandidateDirectoryRow {
+  readonly matchedCount: number | string | null;
   readonly building: string | null;
   readonly campusCode: string;
   readonly campusDialingNote: string | null;
@@ -427,19 +428,23 @@ async function listDirectoryEntries(
       pageRows.map((row) => row.id),
     ),
   );
-  const countConditions = buildDirectoryConditions(
-    batchId,
-    query,
-    rank,
-    canViewAdministratorEntries,
-  );
-  const [countRow] = await measureDirectoryPhase(timing, 'countMs', () =>
-    transaction
-      .select({ count: sql<number>`count(*)` })
-      .from(directoryEntries)
-      .innerJoin(directoryCampuses, eq(directoryCampuses.id, directoryEntries.campusId))
-      .where(and(...countConditions)),
-  );
+  let totalCount = rows.length;
+  if (cursor !== undefined || rows.length > pageSize) {
+    const countConditions = buildDirectoryConditions(
+      batchId,
+      query,
+      rank,
+      canViewAdministratorEntries,
+    );
+    const [countRow] = await measureDirectoryPhase(timing, 'countMs', () =>
+      transaction
+        .select({ count: sql<number>`count(*)` })
+        .from(directoryEntries)
+        .innerJoin(directoryCampuses, eq(directoryCampuses.id, directoryEntries.campusId))
+        .where(and(...countConditions)),
+    );
+    totalCount = Number(countRow?.count ?? 0);
+  }
   const last = pageRows.at(-1);
 
   if (timing !== undefined) {
@@ -461,7 +466,7 @@ async function listDirectoryEntries(
           }),
         }
       : {}),
-    totalCount: Number(countRow?.count ?? 0),
+    totalCount,
   }));
 }
 
@@ -488,6 +493,9 @@ async function listDirectoryEntriesCandidate(
     employeeCodeEntryIds,
   );
   const rank = sql<number>`directory_candidates.search_rank`;
+  // The first page ranks the full candidate set. Count those filtered,
+  // deduplicated matches before LIMIT instead of running the search twice.
+  const matchedCount = cursor === undefined ? sql`COUNT(*) OVER ()` : sql`NULL`;
   const conditions = buildDirectoryConditions(batchId, query, rank, canViewAdministratorEntries);
   if (cursor !== undefined) conditions.push(buildCursorCondition(rank, cursor));
 
@@ -509,6 +517,7 @@ async function listDirectoryEntriesCandidate(
         ${directoryEntries.id} AS id,
         ${directoryEntries.notes} AS notes,
         directory_candidates.search_rank AS searchRank,
+        ${matchedCount} AS matchedCount,
         ${directoryEntries.roomName} AS room,
         ${directoryEntries.sectionName} AS section,
         ${directoryEntries.subunitName} AS subunit
@@ -532,23 +541,28 @@ async function listDirectoryEntriesCandidate(
       pageRows.map((row) => row.id),
     ),
   );
-  const countConditions = buildDirectoryConditions(
-    batchId,
-    query,
-    rank,
-    canViewAdministratorEntries,
-  );
-  const [countRows] = (await measureDirectoryPhase(timing, 'countMs', () =>
-    transaction.execute(sql`
-      SELECT COUNT(*) AS count
-      FROM (${candidates}) AS directory_candidates
-      INNER JOIN ${directoryEntries}
-        ON ${directoryEntries.id} = directory_candidates.entry_id
-      INNER JOIN ${directoryCampuses}
-        ON ${directoryCampuses.id} = ${directoryEntries.campusId}
-      WHERE ${and(...countConditions)}
-    `),
-  )) as unknown as [{ count: number | string }[], unknown];
+  let totalCount = Number(rowsResult[0]?.matchedCount ?? 0);
+  if (cursor !== undefined) {
+    // A cursor excludes earlier rows, but the API total covers all pages.
+    const countConditions = buildDirectoryConditions(
+      batchId,
+      query,
+      rank,
+      canViewAdministratorEntries,
+    );
+    const [countRows] = (await measureDirectoryPhase(timing, 'countMs', () =>
+      transaction.execute(sql`
+        SELECT COUNT(*) AS count
+        FROM (${candidates}) AS directory_candidates
+        INNER JOIN ${directoryEntries}
+          ON ${directoryEntries.id} = directory_candidates.entry_id
+        INNER JOIN ${directoryCampuses}
+          ON ${directoryCampuses.id} = ${directoryEntries.campusId}
+        WHERE ${and(...countConditions)}
+      `),
+    )) as unknown as [{ count: number | string }[], unknown];
+    totalCount = Number(countRows[0]?.count ?? 0);
+  }
   const last = pageRows.at(-1);
 
   if (timing !== undefined) {
@@ -570,7 +584,7 @@ async function listDirectoryEntriesCandidate(
           }),
         }
       : {}),
-    totalCount: Number(countRows[0]?.count ?? 0),
+    totalCount,
   }));
 }
 

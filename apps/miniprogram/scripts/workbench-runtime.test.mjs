@@ -771,6 +771,57 @@ describe('P6-A workbench runtime coordination', () => {
     });
   });
 
+  it.each(['read', 'resume'])(
+    'does not let an old badge poll overwrite a %s or start a second timer',
+    async (action) => {
+      const requests = [];
+      const timers = vi.spyOn(globalThis, 'setTimeout');
+      const pendingTimers = () => timers.mock.calls.filter(([, delay]) => delay === 60000);
+      const request = vi.fn((options) => {
+        if (options.url.endsWith('/groups')) {
+          options.success({ data: [groupSummary()], statusCode: 200 });
+          return;
+        }
+        if (options.url.includes('/notifications/unread-count')) {
+          requests.push(options);
+          return;
+        }
+        const month = readBusinessMonth(options.url);
+        options.success({
+          data: month === undefined ? holidayApiGoldenResponse : calendar(month),
+          statusCode: 200,
+        });
+      });
+      vi.stubGlobal('wx', createWx(createStorage(), request));
+      await import('../src/pages/workbench/index.ts');
+      await enableTestClientCapabilities();
+      const instance = createPageInstance(definition);
+      definition.onLoad.call(instance);
+      definition.onShow.call(instance);
+      await vi.waitFor(() => expect(requests.length).toBe(1));
+      requests[0].success({ data: { unreadCount: 3 }, statusCode: 200 });
+      await vi.waitFor(() => expect(instance.data.notificationUnreadCount).toBe(3));
+      clearTimeout(instance._notificationPollTimer);
+      pendingTimers().at(-1)[0]();
+      await vi.waitFor(() => expect(requests.length).toBe(2));
+      if (action === 'resume') {
+        definition.onHide.call(instance);
+        definition.onShow.call(instance);
+        await vi.waitFor(() => expect(requests.length).toBe(3));
+        requests[2].success({ data: { unreadCount: 0 }, statusCode: 200 });
+        await vi.waitFor(() => expect(instance.data.notificationUnreadCount).toBe(0));
+      } else {
+        definition.handleNotificationUnreadChanged.call(instance, { detail: { unreadCount: 0 } });
+      }
+      const scheduled = pendingTimers().length;
+      requests[1].success({ data: { unreadCount: 3 }, statusCode: 200 });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(instance.data.notificationUnreadCount).toBe(0);
+      expect(pendingTimers().length - scheduled).toBe(action === 'resume' ? 0 : 1);
+      expect(instance._notificationPollTimer).toBeDefined();
+    },
+  );
+
   it('loads and clears the current-group unread badge with the workbench lifecycle', async () => {
     const storage = createStorage();
     const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
