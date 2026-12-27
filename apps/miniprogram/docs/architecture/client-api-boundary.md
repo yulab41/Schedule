@@ -45,7 +45,11 @@ Web 与 Mini 使用相同 endpoint descriptor 和黄金响应。Web 的 Zod 解�
 
 ## P10 通讯录读取边界
 
-`directory-read-client.ts` 复用 Web/API 的院内与员工通讯录契约，覆盖 facets、独立筛选/游标列表和批量 lookup；`directoryKind` 明确区分 `internal` 与 `employee`，路径、query 和批量 ID 均由 endpoint 统一编码。Mini runtime 工厂将这三类读取固定到 `organization` capability，普通成员/访客权限仍由服务端最终判断。原生页面接入前不新增缓存、号码脱敏逻辑或本地搜索副本，完整联系方式只允许停留在页面内存。
+`directory-read-client.ts` 复用 Web/API 的院内与员工通讯录契约，覆盖 facets、独立筛选/游标列表和批量 lookup。`directoryKind` 明确区分 `internal` 与 `employee`，路径、query 和批量 ID 均由 endpoint 统一编码。Mini runtime 工厂将这三类读取固定到 `organization` capability，最终权限由服务端判断。
+
+原生页面仅在已登录、当前群成员权限已确认且功能可用时复用筛选层级。账号、群组、通讯录种类、角色、后台管理员标记和群版本必须匹配。筛选快照经同一契约解码器校验，保存不超过 7 天，最多 4 份，每份不超过 160 Ki 个字符。打开后同步核对当前可见内容，同批次权限收窄也要更新。未发布时清理对应种类，撤权或禁用时清理本群两类，离群、转访客和退出沿用私有缓存清理。完整通讯录卡片和号码仅停留在内存，收藏和常用通过已保存的编号在线查询，搜索词和游标不持久化。
+
+工作台按账号和群组记住已确认的显示偏好，排班按月保存，每群最多 24 个月。预览和离线展示仍受 24 小时限制。翻到内存外的月份时用服务端变更记录核对，发生变更就重新读取。过期副本仅在服务端确认有效后可复用，断网不会延长时限。访客不使用成员缓存。
 
 ## 当前 P2 月历垂直切片
 

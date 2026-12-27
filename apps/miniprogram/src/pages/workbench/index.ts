@@ -1482,10 +1482,7 @@ async function loadWorkbench(
     }
     let groups: readonly GroupSummary[];
     let groupSnapshotOffline = false;
-    const preview =
-      page.data.currentGroupId === '' && !hasLoadedData
-        ? previewStoredCalendar(page, ownerId)
-        : undefined;
+    const preview = !hasLoadedData ? previewStoredCalendar(page, ownerId) : undefined;
     try {
       groups = await client.listGroups(() => isCurrentRequest(page, requestSerial));
     } catch (error) {
@@ -1631,24 +1628,11 @@ async function loadWorkbench(
         ...monthReadOptions(businessMonth),
       }),
     );
-    let activeResult = await staged.active;
+    const active = await staged.active;
     if (!isCurrentRequest(page, requestSerial)) return;
-    if (
-      !groupSnapshotOffline &&
-      plan.freshMonths.has(activeMonth) &&
-      !activeResult.offline &&
-      activeResult.savedAt !== undefined
-    ) {
-      const verifiedAt = Date.now();
-      confirmWorkbenchMonth(
-        ownerId,
-        selectedGroup.id,
-        activeMonth,
-        activeResult.savedAt,
-        verifiedAt,
-      );
-      activeResult = { ...activeResult, savedAt: verifiedAt };
-    }
+    const activeResult = groupSnapshotOffline
+      ? active
+      : confirmVisibleMonth(ownerId, selectedGroup.id, active, plan);
     if (!applyMonthWindow(page, [activeResult], requestedMonths)) {
       throw new Error('Calendar month data is unavailable.');
     }
@@ -2098,7 +2082,8 @@ const UNAVAILABLE_CALENDAR_WINDOW_PLAN: CalendarWindowPlan = {
   holidayVersions: new Map<number, number>(),
 };
 
-// A preview has no active group or tool permissions until /groups confirms them.
+// A preview never grants permissions. A group switch must also match the
+// identity and permissions already selected in the live workbench.
 function previewStoredCalendar(
   page: WorkbenchPageInstance,
   ownerId: string,
@@ -2107,6 +2092,13 @@ function previewStoredCalendar(
   if (!groupId) return undefined;
   const group = readWorkbenchGroupSnapshot(ownerId)?.find((entry) => entry.id === groupId);
   if (!group) return undefined;
+  if (
+    page.data.currentGroupId !== '' &&
+    (page.data.currentGroupId !== group.id ||
+      page.data.currentGroupRoleKind !== group.role ||
+      page.data.currentGroupVersion !== group.version)
+  )
+    return undefined;
   const display = readWorkbenchDisplay(ownerId, group);
   if (!display) return undefined;
   const view = page._calendarViewInitialized ? page.data.viewMode : display.view;
@@ -2130,22 +2122,45 @@ function previewStoredCalendar(
   return group;
 }
 
+function confirmVisibleMonth(
+  ownerId: string,
+  groupId: string,
+  result: MonthReadResult,
+  plan: CalendarWindowPlan,
+): MonthReadResult {
+  const month = result.calendar.businessMonth;
+  if (result.offline || result.savedAt === undefined || !plan.freshMonths.has(month)) return result;
+  const verifiedAt = Date.now();
+  confirmWorkbenchMonth(ownerId, groupId, month, result.savedAt, verifiedAt);
+  return { ...result, savedAt: verifiedAt };
+}
+
 function applyCachedMonthWindow(
   page: WorkbenchPageInstance,
   ownerId: string,
   groupId: string,
   requestedMonths: readonly string[],
-): ReadonlySet<string> {
+  navigation = false,
+): ReadonlySet<string> | undefined {
   const available = new Set<string>();
-  if (page.data.currentGroupRoleKind === 'guest' || groupId === '') return available;
+  if (page.data.currentGroupRoleKind === 'guest' || groupId === '') return undefined;
   const context = calendarContext(page);
   const cached: MonthReadResult[] = [];
   const now = Date.now();
+  let foundPersisted = false;
   for (const businessMonth of requestedMonths) {
+    if (navigation) {
+      const existing = page.monthResources.get(businessMonth) ?? page.monthCache.get(businessMonth);
+      if (existing?.context === context && !existing.offline && !existing.prerendered) {
+        available.add(businessMonth);
+        continue;
+      }
+    }
     const entry = readWorkbenchCache(ownerId, groupId, businessMonth, now, {
       ignoreAge: true,
     });
     if (entry !== undefined) {
+      foundPersisted = true;
       available.add(businessMonth);
       if (now - entry.savedAt >= WORKBENCH_CACHE_TTL_MS) continue;
       cached.push({
@@ -2156,12 +2171,18 @@ function applyCachedMonthWindow(
       });
     }
   }
+  // Ordinary swipes within the live window need no extra round trip.
+  if (navigation && !foundPersisted) return undefined;
   const activeMonth = getActiveBusinessMonth(page);
   if (
     cached.some((item) => item.calendar.businessMonth === activeMonth) &&
     applyMonthWindow(page, cached, requestedMonths)
   ) {
-    applyChangedViewPatch(page, { ...createViewPatch(page), state: 'ready' });
+    applyChangedViewPatch(page, {
+      ...createViewPatch(page),
+      ...(navigation ? { offlineNotice: '正在核对最新排班' } : {}),
+      state: 'ready',
+    });
   }
   return available;
 }
@@ -2344,6 +2365,18 @@ async function readMonth(
     isCurrentRequest(page, requestSerial) && calendarContext(page) === context
       ? rememberMonthRead(page, businessMonth, result)
       : result;
+  const reuseMonth = async (result: MonthReadResult): Promise<MonthReadResult> => {
+    let holidays: HolidayReadModel;
+    try {
+      holidays = await readHolidays(Number(businessMonth.slice(0, 4)));
+    } catch (error) {
+      if (!canUseWorkbenchOfflineFallback(error)) throw error;
+      // A failed holiday revision must not blank an already validated month
+      // or promote its offline validity. A later read will retry the year.
+      return { ...result, offline: true, prerendered: false };
+    }
+    return remember({ ...result, holidays, prerendered: false });
+  };
   if (
     !guest &&
     !options.forceRefresh &&
@@ -2353,8 +2386,7 @@ async function readMonth(
     existing?.offline === false &&
     existing.context === context
   ) {
-    const holidays = await readHolidays(Number(businessMonth.slice(0, 4)));
-    return remember({ ...existing, holidays, prerendered: false });
+    return reuseMonth(existing);
   }
 
   // Incremental validation already proved this month is unchanged, so the
@@ -2367,13 +2399,7 @@ async function readMonth(
       // Resolve the year through the version-aware reader: it answers from the
       // shared per-year cache without a request while the published version is
       // unchanged, and refetches the moment it is not.
-      const holidays = await readHolidays(Number(businessMonth.slice(0, 4)));
-      return remember({
-        ...persisted,
-        context,
-        holidays,
-        offline: false,
-      });
+      return reuseMonth({ ...persisted, context, offline: false });
     }
   }
 
@@ -2472,9 +2498,13 @@ async function refreshWorkbenchWindow(
   page.requestSerial = requestSerial;
   page.requestOwnerId = ownerId;
   try {
-    const plan =
+    const restored =
       options.validate === true
-        ? await planCalendarWindow(page, ownerId, groupId, requestedMonths, requestSerial)
+        ? undefined
+        : applyCachedMonthWindow(page, ownerId, groupId, requestedMonths, true);
+    const plan =
+      options.validate === true || restored !== undefined
+        ? await planCalendarWindow(page, ownerId, groupId, requestedMonths, requestSerial, restored)
         : UNAVAILABLE_CALENDAR_WINDOW_PLAN;
     if (!isCurrentRequest(page, requestSerial) || (options.validate === true && !plan.available))
       return;
@@ -2489,8 +2519,9 @@ async function refreshWorkbenchWindow(
         preferCache: plan.freshMonths.has(businessMonth),
       }),
     );
-    const activeResult = await staged.active;
+    const active = await staged.active;
     if (!isCurrentRequest(page, requestSerial) || page.data.currentGroupId !== groupId) return;
+    const activeResult = confirmVisibleMonth(ownerId, groupId, active, plan);
     if (!applyMonthWindow(page, [activeResult], requestedMonths)) return;
     applyChangedViewPatch(page, {
       ...createViewPatch(page),

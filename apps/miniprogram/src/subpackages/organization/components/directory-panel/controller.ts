@@ -55,7 +55,11 @@ import {
   requireClientCapability,
 } from '../../../../app/client-capability-store.js';
 import { createRuntimeDirectoryReadClient } from '../../../../platform/client-core-calendar.js';
-import { DIRECTORY_PREFERENCES_PREFIX } from '../../../../platform/private-storage.js';
+import {
+  clearDirectoryFacets,
+  DIRECTORY_PREFERENCES_PREFIX,
+} from '../../../../platform/private-storage.js';
+import { facetCacheScope, readFacetCache, writeFacetCache } from './facet-cache.js';
 import { recordMiniTelemetryBoundary } from '../../../../platform/telemetry.js';
 import {
   getStoredWechatProfile,
@@ -192,6 +196,7 @@ interface DirectoryModeRuntime {
   contextSerial: number;
   currentBaseQueryKey: string | undefined;
   facets: DirectoryFacetSnapshot | undefined;
+  facetsConfirmed: boolean;
   filterAdjustmentMessage: string;
   filterProjection: DirectoryFilterProjection;
   filterStates: readonly DirectoryFilterState[];
@@ -608,6 +613,7 @@ function createModeRuntime(groupId = ''): DirectoryModeRuntime {
     contextSerial: 0,
     currentBaseQueryKey: undefined,
     facets: undefined,
+    facetsConfirmed: false,
     filterAdjustmentMessage: '',
     filterProjection: { compatible: new Map(), meaningful: [] },
     filterStates: createDirectoryFilterStates(),
@@ -751,32 +757,35 @@ function revalidateForegroundContext(page: DirectoryPageInstance): Promise<void>
     internal: page._modeRuntimes.internal,
   };
   const serial = ++page._foregroundRefreshSerial;
+  const current = () =>
+    isForegroundRefreshCurrent(page, runtimes, serial, contextSignature, groupId, instanceId);
   let tracked: Promise<void> = Promise.resolve();
   const operation = (async () => {
     try {
       await requireClientCapability('organization');
-      const snapshots = await Promise.all(
-        directoryKinds.map((kind) => page._directoryClient.getFacets(groupId, kind)),
+      if (!current()) return;
+      await Promise.all(
+        directoryKinds.map(async (kind) => {
+          const runtime = runtimes[kind];
+          const contextSerial = runtime.contextSerial;
+          try {
+            const facets = await page._directoryClient.getFacets(groupId, kind);
+            if (!current() || runtime.contextSerial !== contextSerial) return;
+            if (sameDirectoryFacets(runtime.facets, facets)) {
+              runtime.facetsConfirmed = true;
+              return;
+            }
+            await loadFacets(page, kind, runtime, facets);
+          } catch (error) {
+            if (!current() || runtime.contextSerial !== contextSerial) return;
+            if (error instanceof ClientCapabilityDisabledError || isAuthorizationError(error))
+              throw error;
+            if (isUnpublishedDirectory(error)) clearUnavailableMode(page, kind, error);
+          }
+        }),
       );
-      if (
-        !isForegroundRefreshCurrent(page, runtimes, serial, contextSignature, groupId, instanceId)
-      ) {
-        return;
-      }
-      const versionChanged = directoryKinds.some((kind, index) => {
-        const previous = runtimes[kind].facets?.publishedImportVersion;
-        return previous === undefined || previous !== snapshots[index]?.publishedImportVersion;
-      });
-      if (versionChanged) {
-        page._contextSignature = '';
-        startLoad(page);
-      }
     } catch (error) {
-      if (
-        !isForegroundRefreshCurrent(page, runtimes, serial, contextSignature, groupId, instanceId)
-      ) {
-        return;
-      }
+      if (!current()) return;
       if (error instanceof ClientCapabilityDisabledError) {
         setDirectoryDisabled(page, error.message);
       } else if (isAuthorizationError(error)) {
@@ -906,6 +915,7 @@ function invalidateRuntime(runtime: DirectoryModeRuntime): void {
   runtime.currentBaseQueryKey = undefined;
   runtime.completedBaseQueryKey = undefined;
   runtime.facets = undefined;
+  runtime.facetsConfirmed = false;
   runtime.filterAdjustmentMessage = '';
   runtime.filterProjection = { compatible: new Map(), meaningful: [] };
   runtime.filterStates = createDirectoryFilterStates();
@@ -998,6 +1008,8 @@ function setMissingGroupError(page: DirectoryPageInstance, initialKind: Director
 
 function setDirectoryDisabled(page: DirectoryPageInstance, message: string): void {
   initializeRuntimeState(page);
+  invalidateForegroundRefresh(page);
+  discardDirectoryCache(page);
   for (const kind of directoryKinds) {
     const runtime = page._modeRuntimes[kind];
     invalidateRuntime(runtime);
@@ -1027,6 +1039,8 @@ function setDirectoryDisabled(page: DirectoryPageInstance, message: string): voi
 
 function clearDirectoryForAuthorizationError(page: DirectoryPageInstance, message: string): void {
   initializeRuntimeState(page);
+  invalidateForegroundRefresh(page);
+  discardDirectoryCache(page);
   for (const kind of directoryKinds) invalidateRuntime(page._modeRuntimes[kind]);
   page.setData({
     activeSheet: createSheetData(),
@@ -1058,10 +1072,87 @@ function isInvalidCursorError(error: unknown): boolean {
   );
 }
 
+function discardDirectoryCache(page: DirectoryPageInstance, kind?: DirectoryKind): void {
+  if (page._contextSignature !== createClientContextSignature(page)) return;
+  const owner = getStoredWechatProfile()?.id;
+  if (owner && page.data.loadedGroupId) clearDirectoryFacets(owner, page.data.loadedGroupId, kind);
+}
+
+function isUnpublishedDirectory(error: unknown): boolean {
+  return error instanceof ClientCoreError && error.status === 404;
+}
+
+function clearUnavailableMode(
+  page: DirectoryPageInstance,
+  kind: DirectoryKind,
+  error: unknown,
+): void {
+  discardDirectoryCache(page, kind);
+  invalidateRuntime(getRuntime(page, kind));
+  setPaneData(page, kind, {
+    ...createPaneData(kind),
+    facetsErrorMessage: toUserMessage(error, '通讯录暂时不可用。'),
+    facetsLoading: false,
+    retryKind: 'facets',
+    state: 'idle',
+  });
+  if (page.data.directoryKind === kind)
+    page.setData({ activeSheet: createSheetData(), filterSheetOpen: false });
+}
+
+function sameDirectoryFacets(
+  previous: DirectoryFacetSnapshot | undefined,
+  live: DirectoryFacetSnapshot,
+): boolean {
+  // One publication can expose different hierarchies for different permissions.
+  return (
+    previous?.publishedImportVersion === live.publishedImportVersion &&
+    JSON.stringify(previous) === JSON.stringify(live)
+  );
+}
+
+function authorizedFacetCache(page: DirectoryPageInstance, kind: DirectoryKind) {
+  const owner = getStoredWechatProfile()?.id;
+  const { groupId, groupRole, permissionContextReady, groupVersion } = page.properties;
+  if (
+    !owner ||
+    !getStoredWechatToken() ||
+    permissionContextReady !== true ||
+    !groupId ||
+    !Number.isSafeInteger(groupVersion) ||
+    (groupVersion ?? 0) <= 0 ||
+    !['owner', 'administrator', 'member'].includes(groupRole ?? '') ||
+    page._contextSignature !== createClientContextSignature(page)
+  )
+    return undefined;
+  return facetCacheScope(owner, groupId, kind, page._contextSignature);
+}
+
+function showDirectoryFacets(
+  page: DirectoryPageInstance,
+  kind: DirectoryKind,
+  runtime: DirectoryModeRuntime,
+  facets: DirectoryFacetSnapshot,
+): void {
+  if (runtime.sheetScrollVersion !== facets.publishedImportVersion) runtime.sheetScrollTop = 0;
+  runtime.facets = facets;
+  refreshFilterProjection(runtime);
+  const pane = getPaneData(page, kind);
+  setPaneData(page, kind, {
+    activeFilterCount: Object.keys(runtime.filters).length,
+    facetsErrorMessage: '',
+    facetsLoading: false,
+    guideStops: buildGuideStops(runtime, kind),
+    ...(!pane.hasCriteria ? { state: 'idle' as const, retryKind: '' as const } : {}),
+  });
+  syncActiveSheet(page, kind);
+}
+
 async function loadFacets(
   page: DirectoryPageInstance,
   kind: DirectoryKind,
   expectedRuntime?: DirectoryModeRuntime,
+  confirmed?: DirectoryFacetSnapshot,
 ): Promise<void> {
   initializeRuntimeState(page);
   if (page._detached) return;
@@ -1079,6 +1170,7 @@ async function loadFacets(
   runtime.currentBaseQueryKey = undefined;
   runtime.completedBaseQueryKey = undefined;
   runtime.facets = undefined;
+  runtime.facetsConfirmed = false;
   runtime.filterAdjustmentMessage = '';
   runtime.filterProjection = { compatible: new Map(), meaningful: [] };
   runtime.filterStates = createDirectoryFilterStates();
@@ -1113,21 +1205,54 @@ async function loadFacets(
   });
   try {
     await requireClientCapability('organization');
-    const facets = await page._directoryClient.getFacets(groupId, kind);
-    if (!isContextCurrent(page, kind, runtime, serial, groupId, instanceId)) return;
-    if (runtime.sheetScrollVersion !== facets.publishedImportVersion) runtime.sheetScrollTop = 0;
-    runtime.facets = facets;
-    runtime.filters = {};
-    refreshFilterProjection(runtime);
-    setPaneData(page, kind, {
-      activeFilterCount: 0,
-      facetsErrorMessage: '',
-      facetsLoading: false,
-      guideStops: buildGuideStops(runtime, kind),
-      retryKind: '',
-      state: 'idle',
-    });
-    void loadPriorityEntries(page, kind, runtime, serial, groupId, instanceId);
+    if (
+      !isContextCurrent(page, kind, runtime, serial, groupId, instanceId) ||
+      page._contextSignature !== createClientContextSignature(page)
+    )
+      return;
+    const scope = authorizedFacetCache(page, kind);
+    const cached = scope && !confirmed ? readFacetCache(scope) : undefined;
+    if (cached) showDirectoryFacets(page, kind, runtime, cached);
+    if (confirmed?.totalCount !== 0) {
+      void loadPriorityEntries(page, kind, runtime, serial, groupId, instanceId);
+    }
+    const facets = confirmed ?? (await page._directoryClient.getFacets(groupId, kind));
+    if (
+      !isContextCurrent(page, kind, runtime, serial, groupId, instanceId) ||
+      page._contextSignature !== createClientContextSignature(page)
+    )
+      return;
+    runtime.facetsConfirmed = true;
+    if (sameDirectoryFacets(cached, facets)) return;
+    if (scope) writeFacetCache(scope, facets);
+    // A search made while the hierarchy was loading can keep its text and
+    // valid choices. Never append a cursor from an earlier publication.
+    const refreshQuery = cached !== undefined && runtime.currentBaseQueryKey !== undefined;
+    if (cached) {
+      // The verified scope may be narrower. Drop both visible and in-flight
+      // cards before pairing the new hierarchy with authorized lookups.
+      runtime.contextSerial += 1;
+      runtime.priorityEntries = [];
+      resetSearchResults(page, kind);
+      if (facets.totalCount > 0) {
+        void loadPriorityEntries(page, kind, runtime, runtime.contextSerial, groupId, instanceId);
+      }
+    }
+    if (
+      cached &&
+      Object.keys(runtime.filters).length > 0 &&
+      !facets.paths.some((path) =>
+        DIRECTORY_FILTER_KEYS.every(
+          (key) => runtime.filters[key] === undefined || runtime.filters[key] === path[key],
+        ),
+      )
+    ) {
+      runtime.filters = {};
+      runtime.filterStates = createDirectoryFilterStates();
+      runtime.filterAdjustmentMessage = '通讯录已更新，请重新选择筛选条件。';
+    }
+    showDirectoryFacets(page, kind, runtime, facets);
+    if (refreshQuery) void search(page, kind, true);
   } catch (error) {
     if (!isContextCurrent(page, kind, runtime, serial, groupId, instanceId)) return;
     if (error instanceof ClientCapabilityDisabledError) {
@@ -1138,6 +1263,11 @@ async function loadFacets(
       clearDirectoryForAuthorizationError(page, toUserMessage(error, '当前账户无权读取通讯录。'));
       return;
     }
+    if (isUnpublishedDirectory(error)) {
+      clearUnavailableMode(page, kind, error);
+      return;
+    }
+    if (runtime.facets) return;
     setPaneData(page, kind, {
       facetsErrorMessage: toUserMessage(
         error,
@@ -1516,7 +1646,7 @@ function search(
     facetsReady: runtime.facets !== undefined,
     hasFilters: Object.keys(runtime.filters).length > 0,
     pageSessionSearchIndex: page._directorySearchCount,
-    publishedBatchConfirmed: runtime.facets?.publishedImportVersion !== undefined,
+    publishedBatchConfirmed: runtime.facetsConfirmed,
     searchQuery: pane.searchQuery,
   });
   const identity = createQueryIdentity(page, kind, runtime, pane.searchQuery);
@@ -1652,7 +1782,11 @@ function createQueryIdentity(
       pageSize: DIRECTORY_PAGE_SIZE,
       searchQuery,
     }),
-    canReuseCompleted: accountId !== 'account-unknown' && permissionReady && version !== undefined,
+    canReuseCompleted:
+      accountId !== 'account-unknown' &&
+      permissionReady &&
+      runtime.facetsConfirmed &&
+      version !== undefined,
     filters: { ...runtime.filters },
     searchQuery,
   };
@@ -1683,6 +1817,7 @@ function executeDirectoryPageRequest(
       );
       const responseDecodedAt = Date.now();
       if (
+        page._contextSignature !== createClientContextSignature(page) ||
         !isQueryCurrent(
           page,
           kind,
@@ -1991,7 +2126,11 @@ async function loadPriorityEntries(
     const responses = await Promise.all(
       chunks.map((chunk) => page._directoryClient.lookup(groupId, kind, chunk)),
     );
-    if (!isContextCurrent(page, kind, runtime, serial, groupId, instanceId)) return;
+    if (
+      !isContextCurrent(page, kind, runtime, serial, groupId, instanceId) ||
+      page._contextSignature !== createClientContextSignature(page)
+    )
+      return;
     runtime.priorityEntries = responses.flatMap((response) => response.entries);
     syncPrioritySections(page, kind);
   } catch (error) {

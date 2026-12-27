@@ -569,6 +569,380 @@ describe('P10 native directory controller', () => {
     expect(page._modeRuntimes.internal.mainScrollTop).toBe(236);
   });
 
+  function useDeviceStorage() {
+    const storage = new Map();
+    globalThis.wx.getStorageSync.mockImplementation((key) =>
+      key === 'schedule.wechat.session' ? session() : storage.get(key),
+    );
+    globalThis.wx.setStorageSync.mockImplementation((key, value) => storage.set(key, value));
+    globalThis.wx.removeStorageSync = vi.fn((key) => storage.delete(key));
+    globalThis.wx.getStorageInfoSync = () => ({ keys: [...storage.keys()] });
+    return storage;
+  }
+
+  it('opens filters from the last authorized snapshot while checking both directory versions', async () => {
+    const storage = useDeviceStorage();
+    const first = createPageInstance(definition, runtimeProperties());
+    definition.lifetimes.attached.call(first);
+    await vi.waitFor(() => expect(first.data.employeePane.facetsLoading).toBe(false));
+    definition.methods.handleSearchInput.call(first, { detail: { value: '私密查询' } });
+    definition.methods.handleSearch.call(first);
+    await vi.waitFor(() => expect(first.data.internalPane.entries.length).toBeGreaterThan(0));
+    definition.lifetimes.detached.call(first);
+    expect(storage.size).toBe(2);
+    expect(JSON.stringify([...storage])).not.toMatch(
+      /私密查询|0754|6101|session-token|fullNumber|contactName|employeeCode/,
+    );
+
+    deferFacetRequests = true;
+    const second = createPageInstance(definition, runtimeProperties());
+    definition.lifetimes.attached.call(second);
+    await vi.waitFor(() => expect(deferredFacetRequests).toHaveLength(2));
+    expect(second.data.internalPane.facetsLoading).toBe(false);
+    expect(second.data.employeePane.guideStops.length).toBeGreaterThan(0);
+    definition.methods.handleOpenFilters.call(second);
+    expect(second.data.activeSheet.sections.length).toBeGreaterThan(0);
+    definition.methods.handleFilterOption.call(second, {
+      currentTarget: {
+        dataset: { directoryKind: 'internal', filter: 'campusCode', value: 'main' },
+      },
+    });
+    await vi.waitFor(() => expect(second.data.internalPane.entries.length).toBeGreaterThan(0));
+    for (const request of deferredFacetRequests)
+      request.success({ statusCode: 200, data: facets() });
+    await flushPromises();
+    expect(second.data.internalPane.activeFilterCount).toBe(1);
+    expect(second.data.internalPane.state).toBe('ready');
+    expect(second.data.internalPane.entries.length).toBeGreaterThan(0);
+    expect(second.data.filterSheetOpen).toBe(true);
+    definition.methods.handleLoadMore.call(second);
+    await vi.waitFor(() => expect(second.data.internalPane.hasMore).toBe(false));
+    expect(listRequests().at(-1).url).toContain('cursor=cursor-1');
+  });
+
+  it('keeps a valid filter and typed text when the live hierarchy replaces a cached version', async () => {
+    const storage = useDeviceStorage();
+    const first = createPageInstance(definition, runtimeProperties());
+    definition.lifetimes.attached.call(first);
+    await vi.waitFor(() => expect(first.data.employeePane.facetsLoading).toBe(false));
+    definition.lifetimes.detached.call(first);
+    deferFacetRequests = true;
+    const panel = createPageInstance(definition, runtimeProperties());
+    definition.lifetimes.attached.call(panel);
+    await vi.waitFor(() => expect(deferredFacetRequests).toHaveLength(2));
+    definition.methods.handleFilterOption.call(panel, {
+      currentTarget: {
+        dataset: { directoryKind: 'internal', filter: 'campusCode', value: 'main' },
+      },
+    });
+    definition.methods.handleSearchInput.call(panel, { detail: { value: '病案' } });
+    definition.methods.handleSearch.call(panel);
+    await vi.waitFor(() => expect(panel.data.internalPane.state).toBe('ready'));
+    for (const request of deferredFacetRequests)
+      request.success({
+        statusCode: 200,
+        data: { ...facets(), publishedImportVersion: 'v2' },
+      });
+    await vi.waitFor(() =>
+      expect(panel._modeRuntimes.internal.facets.publishedImportVersion).toBe('v2'),
+    );
+    expect(panel.data.internalPane.searchQuery).toBe('病案');
+    expect(panel.data.internalPane.activeFilterCount).toBe(1);
+    await vi.waitFor(() => expect(panel.data.internalPane.state).toBe('ready'));
+    expect(
+      [...storage.values()].every(
+        (value) => JSON.parse(value).facets.publishedImportVersion === 'v2',
+      ),
+    ).toBe(true);
+  });
+
+  it('does not cache more than four hierarchies and still works if device storage is full', async () => {
+    const storage = useDeviceStorage();
+    for (let index = 0; index < 4; index++)
+      storage.set('schedule.directory.facets.v1:other:' + index, 'old');
+    const panel = createPageInstance(definition, runtimeProperties());
+    definition.lifetimes.attached.call(panel);
+    await vi.waitFor(() => expect(panel.data.employeePane.facetsLoading).toBe(false));
+    expect(storage.size).toBe(4);
+    definition.lifetimes.detached.call(panel);
+    globalThis.wx.setStorageSync.mockImplementation(() => {
+      throw new Error('quota');
+    });
+    const other = createPageInstance(definition, runtimeProperties({ groupId: secondGroupId }));
+    definition.lifetimes.attached.call(other);
+    await vi.waitFor(() => expect(other.data.employeePane.guideStops.length).toBeGreaterThan(0));
+    expect(other.data.internalPane.state).toBe('idle');
+    expect(storage.size).toBe(4);
+  });
+
+  it('ignores a late priority lookup when the signed-in account changed', async () => {
+    const storage = useDeviceStorage();
+    const favorite = page(true).entries[0];
+    storage.set(
+      `schedule.directory.preferences.v1:user-1:${groupId}:internal`,
+      JSON.stringify({
+        version: 1,
+        favoriteEntryIds: [favorite.id],
+        usageByEntryId: {},
+      }),
+    );
+    let lookup;
+    const original = globalThis.wx.request.getMockImplementation();
+    globalThis.wx.request.mockImplementation((options) => {
+      if (options.url.endsWith('/directory/lookup')) {
+        lookup = options;
+        return;
+      }
+      return original(options);
+    });
+    const panel = createPageInstance(definition, runtimeProperties());
+    definition.lifetimes.attached.call(panel);
+    await vi.waitFor(() => expect(lookup).toBeDefined());
+    const next = session();
+    next.profile.id = 'user-2';
+    globalThis.wx.getStorageSync.mockImplementation((key) =>
+      key === 'schedule.wechat.session' ? next : storage.get(key),
+    );
+    lookup.success({ statusCode: 200, data: { entries: [favorite] } });
+    await flushPromises();
+    expect(panel.data.internalPane.prioritySections).toEqual([]);
+  });
+
+  it.each(['expired', 'role', 'admin', 'version', 'group', 'unknown', 'corrupt'])(
+    'ignores an unusable directory snapshot (%s)',
+    async (reason) => {
+      const storage = useDeviceStorage();
+      const first = createPageInstance(definition, runtimeProperties());
+      definition.lifetimes.attached.call(first);
+      await vi.waitFor(() => expect(first.data.employeePane.facetsLoading).toBe(false));
+      definition.lifetimes.detached.call(first);
+      expect(storage.size).toBe(2);
+      if (reason === 'expired') {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date(Date.now() + 8 * 86400000));
+      }
+      if (reason === 'corrupt') for (const key of storage.keys()) storage.set(key, 'bad json');
+      deferFacetRequests = true;
+      const second = createPageInstance(
+        definition,
+        runtimeProperties({
+          groupId: reason === 'group' ? secondGroupId : groupId,
+          groupRole: reason === 'role' ? 'administrator' : 'member',
+          groupIsDeveloperAdmin: reason === 'admin',
+          groupVersion: reason === 'version' ? 4 : 3,
+          permissionContextReady: reason !== 'unknown',
+        }),
+      );
+      definition.lifetimes.attached.call(second);
+      await vi.waitFor(() => expect(deferredFacetRequests).toHaveLength(2));
+      expect(second.data.internalPane.guideStops).toEqual([]);
+      expect(second.data.internalPane.facetsLoading).toBe(true);
+      definition.lifetimes.detached.call(second);
+    },
+  );
+
+  it('purges both stored directory modes on a denied refresh and ignores the other late response', async () => {
+    const storage = useDeviceStorage();
+    const first = createPageInstance(definition, runtimeProperties());
+    definition.lifetimes.attached.call(first);
+    await vi.waitFor(() => expect(first.data.employeePane.facetsLoading).toBe(false));
+    definition.lifetimes.detached.call(first);
+    expect(storage.size).toBe(2);
+    deferFacetRequests = true;
+    const second = createPageInstance(definition, runtimeProperties());
+    definition.lifetimes.attached.call(second);
+    await vi.waitFor(() => expect(deferredFacetRequests).toHaveLength(2));
+    deferredFacetRequests[0].success({
+      statusCode: 403,
+      data: { error: { code: 'FORBIDDEN', message: '拒绝', requestId: 'test' } },
+    });
+    await vi.waitFor(() => expect(second.data.internalPane.state).toBe('error'));
+    deferredFacetRequests[1].success({ statusCode: 200, data: facets() });
+    await flushPromises();
+    expect(storage.size).toBe(0);
+    expect(second.data.employeePane.guideStops).toEqual([]);
+  });
+
+  it.each(['reopen', 'foreground'])(
+    'applies a narrower hierarchy from the same publication on %s',
+    async (trigger) => {
+      const storage = useDeviceStorage();
+      let panel = createPageInstance(definition, runtimeProperties());
+      definition.lifetimes.attached.call(panel);
+      await vi.waitFor(() => expect(storage.size).toBe(2));
+      expect(panel.data.internalPane.guideStops.length).toBeGreaterThan(0);
+      facetsResponse = {
+        ...emptyFacets(),
+        publishedImportVersion: facets().publishedImportVersion,
+      };
+      if (trigger === 'reopen') {
+        definition.lifetimes.detached.call(panel);
+        panel = createPageInstance(definition, runtimeProperties());
+        definition.lifetimes.attached.call(panel);
+      } else definition.methods.handleForegroundRefresh.call(panel);
+      await vi.waitFor(() => expect(panel._modeRuntimes.internal.facets?.totalCount).toBe(0));
+      expect(panel.data.internalPane.guideStops).toEqual([]);
+      expect(
+        [...storage.values()].every((value) => JSON.parse(value).facets.totalCount === 0),
+      ).toBe(true);
+    },
+  );
+
+  it.each(['reopen', 'foreground'])(
+    'discards an unpublished directory without hiding its peer on %s',
+    async (trigger) => {
+      const storage = useDeviceStorage();
+      let panel = createPageInstance(definition, runtimeProperties());
+      definition.lifetimes.attached.call(panel);
+      await vi.waitFor(() => expect(storage.size).toBe(2));
+      deferFacetRequests = true;
+      if (trigger === 'reopen') {
+        definition.lifetimes.detached.call(panel);
+        panel = createPageInstance(definition, runtimeProperties());
+        definition.lifetimes.attached.call(panel);
+      } else definition.methods.handleForegroundRefresh.call(panel);
+      await vi.waitFor(() => expect(deferredFacetRequests).toHaveLength(2));
+      for (const request of deferredFacetRequests) {
+        if (request.url.endsWith('/employee-directory/facets'))
+          request.success({ statusCode: 200, data: facets() });
+        else
+          request.success({
+            statusCode: 404,
+            data: { error: { code: 'NOT_FOUND', message: '尚未发布', requestId: 'test' } },
+          });
+      }
+      await vi.waitFor(() => expect(storage.size).toBe(1));
+      expect(panel.data.internalPane.guideStops).toEqual([]);
+      expect(panel.data.internalPane.facetsErrorMessage).toContain('尚未发布');
+      expect(panel.data.employeePane.guideStops.length).toBeGreaterThan(0);
+    },
+  );
+
+  it.each(['early', 'late'])(
+    'drops a favorite from a superseded visibility scope (%s)',
+    async (order) => {
+      const storage = useDeviceStorage();
+      const first = createPageInstance(definition, runtimeProperties());
+      definition.lifetimes.attached.call(first);
+      await vi.waitFor(() => expect(storage.size).toBe(2));
+      definition.lifetimes.detached.call(first);
+      const favorite = page(true).entries[0];
+      storage.set(
+        `schedule.directory.preferences.v1:user-1:${groupId}:internal`,
+        JSON.stringify({
+          version: 1,
+          favoriteEntryIds: [favorite.id],
+          usageByEntryId: {},
+        }),
+      );
+      const lookups = [];
+      const original = globalThis.wx.request.getMockImplementation();
+      globalThis.wx.request.mockImplementation((options) => {
+        if (options.url.endsWith('/directory/lookup')) {
+          lookups.push(options);
+          return;
+        }
+        return original(options);
+      });
+      deferFacetRequests = true;
+      const panel = createPageInstance(definition, runtimeProperties());
+      definition.lifetimes.attached.call(panel);
+      await vi.waitFor(() => expect(lookups).toHaveLength(1));
+      const respond = () => lookups[0].success({ statusCode: 200, data: { entries: [favorite] } });
+      if (order === 'early') {
+        respond();
+        await vi.waitFor(() => expect(panel.data.internalPane.prioritySections.length).toBe(1));
+      }
+      for (const request of deferredFacetRequests)
+        request.success({
+          statusCode: 200,
+          data: { ...emptyFacets(), publishedImportVersion: facets().publishedImportVersion },
+        });
+      await vi.waitFor(() => expect(panel._modeRuntimes.internal.facets.totalCount).toBe(0));
+      if (order === 'late') respond();
+      await flushPromises();
+      expect(panel.data.internalPane.prioritySections).toEqual([]);
+      expect(panel._modeRuntimes.internal.priorityEntries).toEqual([]);
+      expect(lookups).toHaveLength(1);
+    },
+  );
+
+  it('never deletes another account cache on a late denied response', async () => {
+    const storage = useDeviceStorage();
+    deferFacetRequests = true;
+    const panel = createPageInstance(definition, runtimeProperties());
+    definition.lifetimes.attached.call(panel);
+    await vi.waitFor(() => expect(deferredFacetRequests).toHaveLength(2));
+    const next = session();
+    next.profile.id = 'user-2';
+    globalThis.wx.getStorageSync.mockImplementation((key) =>
+      key === 'schedule.wechat.session' ? next : storage.get(key),
+    );
+    const newKey = `schedule.directory.facets.v1:user-2:${groupId}:internal`;
+    storage.set(newKey, 'new-account');
+    deferredFacetRequests[0].success({
+      statusCode: 403,
+      data: { error: { code: 'FORBIDDEN', message: '拒绝', requestId: 'test' } },
+    });
+    await flushPromises();
+    await flushPromises();
+    expect(storage.get(newKey)).toBe('new-account');
+  });
+
+  it('does not restore a revoked snapshot from an earlier pending foreground check', async () => {
+    const storage = useDeviceStorage();
+    const panel = createPageInstance(definition, runtimeProperties());
+    definition.lifetimes.attached.call(panel);
+    await vi.waitFor(() => expect(storage.size).toBe(2));
+    deferFacetRequests = true;
+    panel.properties = { ...panel.properties, contextRefreshRevision: 2 };
+    definition.observers.contextRefreshRevision.call(panel);
+    await vi.waitFor(() => expect(deferredFacetRequests).toHaveLength(2));
+    unauthorizedNextList = true;
+    definition.methods.handleSearchInput.call(panel, { detail: { value: '病案' } });
+    definition.methods.handleSearch.call(panel);
+    await vi.waitFor(() => expect(panel.data.internalPane.state).toBe('error'));
+    expect(storage.size).toBe(0);
+    for (const request of deferredFacetRequests)
+      request.success({ statusCode: 200, data: facets() });
+    await flushPromises();
+    await flushPromises();
+    expect(panel.data.internalPane.state).toBe('error');
+    expect(panel.data.employeePane.guideStops).toEqual([]);
+    expect(storage.size).toBe(0);
+    expect(deferredFacetRequests).toHaveLength(2);
+  });
+
+  it('loads favorite cards without waiting for a slow facet response', async () => {
+    const storage = useDeviceStorage();
+    const favorite = page(true).entries[0];
+    storage.set(
+      `schedule.directory.preferences.v1:user-1:${groupId}:internal`,
+      JSON.stringify({
+        version: 1,
+        favoriteEntryIds: [favorite.id],
+        usageByEntryId: {},
+      }),
+    );
+    const original = globalThis.wx.request.getMockImplementation();
+    globalThis.wx.request.mockImplementation((options) => {
+      if (options.url.endsWith('/directory/lookup')) {
+        options.success({ statusCode: 200, data: { entries: [favorite] } });
+        return;
+      }
+      return original(options);
+    });
+    deferFacetRequests = true;
+    const panel = createPageInstance(definition, runtimeProperties());
+    definition.lifetimes.attached.call(panel);
+    await vi.waitFor(() => expect(deferredFacetRequests).toHaveLength(2));
+    await vi.waitFor(() =>
+      expect(panel.data.internalPane.prioritySections[0]?.key).toBe('favorites'),
+    );
+    expect(panel.data.internalPane.facetsLoading).toBe(true);
+    expect(JSON.stringify([...storage])).not.toContain('0754');
+  });
+
   it('revalidates a standalone foreground return without clearing an unchanged query', async () => {
     const page = createPageInstance(definition, runtimeProperties({ embedded: false }));
     definition.lifetimes.attached.call(page);
@@ -1176,11 +1550,16 @@ describe('P10 native directory controller', () => {
     page.properties = { ...page.properties, contextRefreshRevision: 2 };
     definition.observers.contextRefreshRevision.call(page);
     await vi.waitFor(() =>
-      expect(
-        requests.filter((request) => request.url.endsWith(`/groups/${groupId}/directory/facets`)),
-      ).toHaveLength(3),
+      expect(page._modeRuntimes.internal.facets?.publishedImportVersion).toBe(
+        'controller-fixture-v2',
+      ),
     );
     await vi.waitFor(() => expect(page.data.internalPane.facetsLoading).toBe(false));
+    for (const path of ['directory', 'employee-directory']) {
+      expect(
+        requests.filter((request) => request.url.endsWith(`/groups/${groupId}/${path}/facets`)),
+      ).toHaveLength(2);
+    }
     definition.methods.handleOpenFilters.call(page);
     expect(page.data.activeSheet.scrollTop).toBe(0);
   });
@@ -1217,6 +1596,7 @@ describe('P10 native directory controller', () => {
   });
 
   it('keeps transition cards visible but disables call and favorite side effects', async () => {
+    const storage = useDeviceStorage();
     const page = createPageInstance(definition, runtimeProperties());
     definition.lifetimes.attached.call(page);
     await vi.waitFor(() => expect(page.data.internalPane.facetsLoading).toBe(false));
@@ -1232,6 +1612,10 @@ describe('P10 native directory controller', () => {
     definition.methods.handleSearch.call(page);
     await vi.waitFor(() => expect(page.data.internalPane.interactionDisabled).toBe(true));
     expect(page.data.internalPane.entries).toHaveLength(1);
+    expect(
+      [...storage.keys()].every((key) => key.startsWith('schedule.directory.facets.v1:')),
+    ).toBe(true);
+    const writes = globalThis.wx.setStorageSync.mock.calls.length;
 
     definition.methods.handleToggleFavorite.call(page, {
       currentTarget: { dataset: { directoryKind: 'internal', groupId: card.id } },
@@ -1241,7 +1625,7 @@ describe('P10 native directory controller', () => {
         dataset: { directoryKind: 'internal', groupId: card.id, number: dialNumber },
       },
     });
-    expect(globalThis.wx.setStorageSync).not.toHaveBeenCalled();
+    expect(globalThis.wx.setStorageSync).toHaveBeenCalledTimes(writes);
     expect(globalThis.wx.makePhoneCall).not.toHaveBeenCalled();
   });
 

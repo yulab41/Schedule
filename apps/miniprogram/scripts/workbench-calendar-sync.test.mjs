@@ -381,6 +381,78 @@ describe('MINI calendar incremental sync', () => {
     page.onHide.call(page);
   });
 
+  it('can display a previously visited member group before the group refresh finishes', async () => {
+    const second = { ...groupSummary(), id: 'group-2', name: '护士组' };
+    const storage = warmStorage(VISIBLE_WINDOW, holidayYear(2026, []));
+    const month = '2026-09';
+    const secondPrefix = MONTH_PREFIX.replace(GROUP_ID, second.id);
+    storage.set(secondPrefix + month, {
+      ...storage.get(MONTH_PREFIX + month),
+      calendar: { ...calendar(month), groupId: second.id },
+    });
+    storage.set(`schedule.wechat.workbench.display.v1:${OWNER_ID}:${second.id}`, {
+      view: 'month',
+      monthShiftTypeId: null,
+      role: second.role,
+      version: second.version,
+      savedAt: Date.now(),
+    });
+    let held;
+    let switching = false;
+    const instance = await startWorkbench(
+      createRequest((options) => {
+        if (options.url.endsWith('/groups')) {
+          if (switching) held = options;
+          else options.success({ statusCode: 200, data: [groupSummary(), second] });
+          return true;
+        }
+        if (options.url.includes('/calendar-changes')) {
+          options.success({ statusCode: 200, data: changes(5, false, [holidayVersion(2026, 1)]) });
+          return true;
+        }
+        return false;
+      }),
+      storage,
+    );
+    await vi.waitFor(() => expect(instance._calendarStreamKey).toBeDefined());
+    switching = true;
+    instance.handleGroupSelect.call(instance, {
+      currentTarget: { dataset: { groupId: second.id } },
+    });
+    await vi.waitFor(() => expect(held).toBeDefined());
+    expect(instance.calendar?.groupId).toBe(second.id);
+    expect(instance.data.offlineNotice).toContain('核对');
+    held.success({ statusCode: 403, data: { code: 'FORBIDDEN' } });
+    await vi.waitFor(() => expect(instance.data.state).toBe('error'));
+    expect(instance.calendar).toBeUndefined();
+    expect(storage.has(secondPrefix + month)).toBe(false);
+    instance.onHide.call(instance);
+  });
+
+  it('purges cached member data for a group that is now guest-only, even off screen', async () => {
+    const second = { ...groupSummary(), id: 'group-2', role: 'guest' };
+    const storage = warmStorage(VISIBLE_WINDOW, holidayYear(2026, []));
+    const keys = [
+      MONTH_PREFIX.replace(GROUP_ID, second.id) + '2026-09',
+      `schedule.wechat.workbench.contacts.v1:${OWNER_ID}:${second.id}`,
+      `schedule.wechat.workbench.display.v1:${OWNER_ID}:${second.id}`,
+      `schedule.directory.facets.v1:${OWNER_ID}:${second.id}:employee`,
+    ];
+    for (const key of keys) storage.set(key, 'old');
+    const instance = await startWorkbench(
+      createRequest((options) => {
+        if (!options.url.endsWith('/groups')) return false;
+        options.success({ statusCode: 200, data: [groupSummary(), second] });
+        return true;
+      }),
+      storage,
+    );
+    await vi.waitFor(() => expect(instance.data.currentGroupId).toBe(GROUP_ID));
+    expect(keys.filter((key) => storage.has(key))).toEqual([]);
+    expect(storage.has(MONTH_PREFIX + '2026-09')).toBe(true);
+    instance.onHide.call(instance);
+  });
+
   it('does not paint the previous in-memory window after a day in the background', async () => {
     let holdGroups = false;
     const page = await startWorkbench(
@@ -428,6 +500,81 @@ describe('MINI calendar incremental sync', () => {
     await vi.waitFor(() => expect(storage.get(CURSOR_KEY).lastSeq).toBe(6));
     expect(storage.has(`${MONTH_PREFIX}2026-01`)).toBe(false);
   });
+
+  it.each(['unchanged', 'corrected', 'expired', 'revoked', 'holiday-outage'])(
+    'checks a persisted historical window when scrolling beyond memory (%s)',
+    async (scenario) => {
+      const historical = ['2026-01', '2026-02', '2026-03', '2026-04', '2026-05'];
+      const storage = warmStorage([...VISIBLE_WINDOW, ...historical], holidayYear(2026, []));
+      storage.set(CURSOR_KEY, { lastSeq: 5, revision: 5, savedAt: Date.now() });
+      storage.set(`schedule.wechat.workbench.contacts.v1:${OWNER_ID}:${GROUP_ID}`, {
+        contacts: calendar('2026-09').members.map(({ membershipId }) => ({ membershipId })),
+      });
+      if (scenario === 'expired') storage.get(MONTH_PREFIX + '2026-04').savedAt -= 2 * DAY;
+      let holdValidation = false;
+      let validation;
+      const requests = [];
+      const request = createRequest((options) => {
+        requests.push(options.url);
+        if (holdValidation && scenario === 'holiday-outage' && options.url.includes('/holidays')) {
+          options.success({ statusCode: 503, data: {} });
+          return true;
+        }
+        if (!options.url.includes('/calendar-changes')) return false;
+        if (holdValidation) validation = options;
+        else
+          options.success({ statusCode: 200, data: changes(5, false, [holidayVersion(2026, 1)]) });
+        return true;
+      });
+      const instance = await startWorkbench(request, storage);
+      await vi.waitFor(() => expect(instance._calendarStreamKey).toBeDefined());
+      requests.length = 0;
+      holdValidation = true;
+      instance.data.businessMonth = '2026-04';
+      instance.data.selectedDate = '2026-04-12';
+      instance.handleMonthSettled.call(instance, { detail: { continues: false } });
+      await vi.waitFor(() => expect(validation).toBeDefined());
+      expect(readBusinessMonths(requests)).toEqual([]);
+      if (scenario === 'expired') expect(instance.calendar.businessMonth).not.toBe('2026-04');
+      else expect(instance.calendar.businessMonth).toBe('2026-04');
+      if (scenario === 'holiday-outage') {
+        validation.success({ statusCode: 200, data: changes(5, false, [holidayVersion(2026, 2)]) });
+        await vi.waitFor(() => expect(instance.data.state).toBe('offline'));
+        expect(instance.calendar.businessMonth).toBe('2026-04');
+        expect(readBusinessMonths(requests)).toEqual([]);
+      } else if (scenario === 'revoked') {
+        validation.success({ statusCode: 403, data: { code: 'FORBIDDEN' } });
+        await vi.waitFor(() => expect(instance.data.state).toBe('error'));
+        expect(instance.calendar).toBeUndefined();
+        expect(storage.has(MONTH_PREFIX + '2026-04')).toBe(false);
+      } else {
+        const corrected = scenario === 'corrected';
+        const events = corrected
+          ? [
+              {
+                businessMonth: '2026-04',
+                kind: 'schedule',
+                seq: 6,
+                changedAt: '2026-09-15T03:00:00.000Z',
+              },
+            ]
+          : [];
+        validation.success({
+          statusCode: 200,
+          data: changes(corrected ? 6 : 5, false, [holidayVersion(2026, 1)], events),
+        });
+        await vi.waitFor(() => {
+          expect(instance.calendar.businessMonth).toBe('2026-04');
+          expect(instance.monthResources.get('2026-04')?.prerendered).not.toBe(true);
+          expect(instance.data.offlineNotice).toBe('');
+        });
+        expect(readBusinessMonths(requests)).toEqual(corrected ? ['2026-04'] : []);
+        expect(storage.get(MONTH_PREFIX + '2026-04').savedAt).toBeGreaterThan(Date.now() - DAY);
+        expect(instance.data.offlineNotice).toBe('');
+      }
+      instance.onHide.call(instance);
+    },
+  );
 
   it('does not advance the cursor when any stale adjacent month failed', async () => {
     const storage = warmStorage(VISIBLE_WINDOW, holidayYear(2026, []));

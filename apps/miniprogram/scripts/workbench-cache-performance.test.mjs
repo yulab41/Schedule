@@ -21,6 +21,24 @@ describe('bounded persistent workbench reads', () => {
   });
   afterEach(() => vi.unstubAllGlobals());
 
+  it('restores the right display when returning from another group and drops it on departure', async () => {
+    const cache = await import('../src/platform/workbench-read.ts');
+    const nurses = { id: 'nurses', version: 1, role: 'member' };
+    const doctors = { id: 'doctors', version: 2, role: 'member' };
+    const nurseDisplay = { view: 'month', monthShiftTypeId: 'office' };
+    const doctorDisplay = { view: 'week', monthShiftTypeId: null };
+    cache.writeStoredWorkbenchGroupId('owner', nurses.id);
+    cache.rememberWorkbenchDisplay('owner', nurses, nurseDisplay);
+    cache.writeStoredWorkbenchGroupId('owner', doctors.id);
+    cache.rememberWorkbenchDisplay('owner', doctors, doctorDisplay);
+    cache.writeStoredWorkbenchGroupId('owner', nurses.id);
+    expect(cache.readWorkbenchDisplay('owner', nurses)).toEqual(nurseDisplay);
+    expect(cache.readWorkbenchDisplay('owner', doctors)).toBeUndefined();
+    cache.pruneWorkbenchCaches('owner', new Set([nurses.id]));
+    cache.writeStoredWorkbenchGroupId('owner', doctors.id);
+    expect(cache.readWorkbenchDisplay('owner', doctors)).toBeUndefined();
+  });
+
   it('keeps a preview scoped to the selected member, role, group version and 24-hour lifetime', async () => {
     const cache = await import('../src/platform/workbench-read.ts');
     const group = { id: 'group-1', version: 4, role: 'member' };

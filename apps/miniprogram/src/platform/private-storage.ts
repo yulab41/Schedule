@@ -6,6 +6,8 @@ export const WORKBENCH_GROUP_SNAPSHOT_V2_PREFIX = 'schedule.wechat.workbench.gro
 export const WORKBENCH_CALENDAR_CURSOR_PREFIX = 'schedule.wechat.workbench.calendar-cursor.v1:';
 export const WORKBENCH_CONTACTS_PREFIX = 'schedule.wechat.workbench.contacts.v1:';
 export const DIRECTORY_PREFERENCES_PREFIX = 'schedule.directory.preferences.v1:';
+export const DIRECTORY_FACETS_PREFIX = 'schedule.directory.facets.v1:';
+export const WORKBENCH_DISPLAY_PREFIX = 'schedule.wechat.workbench.display.v1:';
 
 const privateBusinessPrefixes = [
   WORKBENCH_CACHE_V1_PREFIX,
@@ -14,6 +16,8 @@ const privateBusinessPrefixes = [
   WORKBENCH_CALENDAR_CURSOR_PREFIX,
   WORKBENCH_CONTACTS_PREFIX,
   DIRECTORY_PREFERENCES_PREFIX,
+  DIRECTORY_FACETS_PREFIX,
+  WORKBENCH_DISPLAY_PREFIX,
 ] as const;
 
 export function clearWechatSessionStorage(): void {
@@ -33,6 +37,8 @@ export function clearPrivateBusinessStorageForGroup(ownerId: string, groupId: st
   const cursorPrefix = `${WORKBENCH_CALENDAR_CURSOR_PREFIX}${ownerId}:${groupId}`;
   const directoryPrefix = `${DIRECTORY_PREFERENCES_PREFIX}${ownerId}:${groupId}:`;
   const contactsKey = `${WORKBENCH_CONTACTS_PREFIX}${ownerId}:${groupId}`;
+  clearDirectoryFacets(ownerId, groupId);
+  removeStorage(`${WORKBENCH_DISPLAY_PREFIX}${ownerId}:${groupId}`);
   for (const key of readStorageKeys()) {
     if (
       key.startsWith(prefix) ||
@@ -45,6 +51,16 @@ export function clearPrivateBusinessStorageForGroup(ownerId: string, groupId: st
   const selected = readStorage(WORKBENCH_GROUP_STORAGE_KEY);
   if (isRecord(selected) && selected['ownerId'] === ownerId && selected['groupId'] === groupId) {
     removeStorage(WORKBENCH_GROUP_STORAGE_KEY);
+  }
+}
+
+export function clearDirectoryFacets(
+  ownerId: string,
+  groupId: string,
+  mode?: 'internal' | 'employee',
+): void {
+  for (const kind of mode ? [mode] : ['internal', 'employee']) {
+    removeStorage(`${DIRECTORY_FACETS_PREFIX}${ownerId}:${groupId}:${kind}`);
   }
 }
 

@@ -173,6 +173,7 @@ const BUNDLED_ONLY_TYPESCRIPT_MODULES = new Set([
   'features/workbench/workbench-tool-access.ts',
   'subpackages/organization/components/directory-entry-card/tail-path/path-layout.ts',
   'subpackages/organization/components/directory-panel/query-runtime.ts',
+  'subpackages/organization/components/directory-panel/facet-cache.ts',
   'subpackages/organization/components/shift-color-picker/color.ts',
   'subpackages/scheduling/components/schedule-calendar-preview/model.ts',
   'subpackages/workflows/components/settings-intent.ts',

@@ -23,12 +23,15 @@ import {
 import {
   clearLegacyWorkbenchStorage,
   clearPrivateBusinessStorageForGroup,
+  DIRECTORY_FACETS_PREFIX,
+  DIRECTORY_PREFERENCES_PREFIX,
   readStorageKeys,
   WORKBENCH_CALENDAR_CURSOR_PREFIX,
   WORKBENCH_CONTACTS_PREFIX,
   WORKBENCH_CACHE_V2_PREFIX,
   WORKBENCH_GROUP_SNAPSHOT_V2_PREFIX,
   WORKBENCH_GROUP_STORAGE_KEY,
+  WORKBENCH_DISPLAY_PREFIX,
 } from './private-storage.js';
 
 export const WORKBENCH_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -113,7 +116,11 @@ export function createWorkbenchReadClient(): {
         (isCurrent?.() ?? true)
       ) {
         writeWorkbenchGroupSnapshot(ownerId, groups);
-        pruneWorkbenchCaches(ownerId, new Set(groups.map((group) => group.id)));
+        pruneWorkbenchCaches(
+          ownerId,
+          new Set(groups.map((group) => group.id)),
+          new Set(groups.filter((group) => group.role === 'guest').map((group) => group.id)),
+        );
       }
       return groups;
     },
@@ -538,27 +545,36 @@ export function readWorkbenchGroupSnapshot(
   return decodedGroups.data;
 }
 
-export function pruneWorkbenchCaches(ownerId: string, activeGroupIds: ReadonlySet<string>): void {
+export function pruneWorkbenchCaches(
+  ownerId: string,
+  activeGroupIds: ReadonlySet<string>,
+  guestGroupIds: ReadonlySet<string> = new Set(),
+): void {
   clearLegacyWorkbenchStorage();
-  const ownerPrefix = `${WORKBENCH_CACHE_V2_PREFIX}${ownerId}:`;
-  const contactsPrefix = `${WORKBENCH_CONTACTS_PREFIX}${ownerId}:`;
-  const departedGroups = new Set<string>();
+  const prefixes = [
+    WORKBENCH_CACHE_V2_PREFIX,
+    WORKBENCH_CONTACTS_PREFIX,
+    WORKBENCH_DISPLAY_PREFIX,
+    DIRECTORY_FACETS_PREFIX,
+    WORKBENCH_CALENDAR_CURSOR_PREFIX,
+    DIRECTORY_PREFERENCES_PREFIX,
+  ].map((prefix) => `${prefix}${ownerId}:`);
+  const purge = new Set<string>();
   for (const key of readStorageKeys()) {
-    const prefix = key.startsWith(ownerPrefix)
-      ? ownerPrefix
-      : key.startsWith(contactsPrefix)
-        ? contactsPrefix
-        : undefined;
+    const prefix = prefixes.find((candidate) => key.startsWith(candidate));
     if (prefix === undefined) continue;
     const groupId = key.slice(prefix.length).split(':', 1)[0];
-    if (groupId !== undefined && !activeGroupIds.has(groupId)) {
-      departedGroups.add(groupId);
+    if (groupId !== undefined && (!activeGroupIds.has(groupId) || guestGroupIds.has(groupId))) {
+      purge.add(groupId);
     }
   }
-  for (const groupId of departedGroups) clearPrivateBusinessStorageForGroup(ownerId, groupId);
   const selectedGroupId = readStoredWorkbenchGroupId(ownerId);
-  if (selectedGroupId !== undefined && !activeGroupIds.has(selectedGroupId)) {
-    clearPrivateBusinessStorageForGroup(ownerId, selectedGroupId);
+  if (selectedGroupId !== undefined && !activeGroupIds.has(selectedGroupId))
+    purge.add(selectedGroupId);
+  for (const groupId of purge) clearPrivateBusinessStorageForGroup(ownerId, groupId);
+  if (selectedGroupId !== undefined && guestGroupIds.has(selectedGroupId)) {
+    // Keep the selected guest group but drop any previous member preference.
+    writeStorage(WORKBENCH_GROUP_STORAGE_KEY, { ownerId, groupId: selectedGroupId });
   }
 }
 
@@ -572,6 +588,25 @@ export function clearWorkbenchGroupCaches(ownerId: string, groupId: string): voi
 }
 
 export function writeStoredWorkbenchGroupId(ownerId: string, groupId: string): void {
+  // Archive the outgoing display only on a switch. Existing selections from
+  // trial 236 already include this data and need no migration.
+  const previous = readStorage(WORKBENCH_GROUP_STORAGE_KEY);
+  if (
+    isRecord(previous) &&
+    previous.ownerId === ownerId &&
+    typeof previous.groupId === 'string' &&
+    isRecord(previous.display)
+  ) {
+    if (previous.groupId === groupId) return;
+    const { view, monthShiftTypeId, version, role, savedAt } = previous.display;
+    writeStorage(`${WORKBENCH_DISPLAY_PREFIX}${ownerId}:${previous.groupId}`, {
+      view,
+      monthShiftTypeId,
+      version,
+      role,
+      savedAt,
+    });
+  }
   writeStorage(WORKBENCH_GROUP_STORAGE_KEY, { groupId, ownerId });
 }
 
@@ -603,11 +638,13 @@ export function readWorkbenchDisplay(
     group.role === 'guest' ||
     !isRecord(selection) ||
     selection.ownerId !== ownerId ||
-    selection.groupId !== group.id ||
-    !isRecord(selection.display)
+    selection.groupId !== group.id
   )
     return undefined;
-  const { savedAt, version, role, view, monthShiftTypeId } = selection.display;
+  const display =
+    selection.display ?? readStorage(`${WORKBENCH_DISPLAY_PREFIX}${ownerId}:${group.id}`);
+  if (!isRecord(display)) return undefined;
+  const { savedAt, version, role, view, monthShiftTypeId } = display;
   if (
     typeof savedAt !== 'number' ||
     !Number.isFinite(savedAt) ||
