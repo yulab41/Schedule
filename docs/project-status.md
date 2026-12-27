@@ -1,10 +1,10 @@
 # Project Status
 
-## 当前批次：小程序与服务器性能和稳定性复查
+## 当前批次：性能和稳定性修复已上线，体验版 238 待用户复核
 
-- [STABLE-01–04](audit/performance-stability-20261227.md) 从 `5e19e008` 复查生产 `0693be1b` 和体验版 .237。独占 general-4，依赖复用。修复通讯录重复搜索计数、冷搜索不能翻页、旧角标轮询和通知分页覆盖已读。隔离 MySQL 等定向 58 项、小程序 194 项及通知 38 项通过。检查点 `fix(perf): avoid duplicate directory scans and stale mini program requests`。
-- 应用 `54151bcd` 和工作台证明 `bad1886d` 已推送。`pnpm verify` 通过，根 1479、Codex 83，最终 Mini 1442 通过/23 跳过，发布验证 29 项。备份 `960cb405-274a-433d-aba4-fd0fa235841c` 已核验，生产 `bad1886d`、schema 73，完整核验通过。体验版 `.238@bad1886` 已上传。
-- STABLE-05 两次白名单检查均因本机连接短暂拒绝而回退。原 127 版已核对。修复检查点 `fix(ops): retry transient client policy probe failures`，真实 Bash 模拟故障等 120 项通过。下一任务是从当前前驱备份发布控制脚本，放行 .238 并核验后停止。小程序源码不变，无需重新上传。
+- [STABLE-01–05](audit/performance-stability-20261227.md) 修复目录查询重复计数、首次搜索不能翻页、旧角标请求、通知分页覆盖已读和版本检查误回退。应用 `54151bcd`、工作台证明 `bad1886d`、控制脚本 `9bb279aa` 已推送。
+- `pnpm verify` 通过，根 1479、Codex 83，最终 Mini 1442 通过/23 跳过。隔离 MySQL 等 58 项、发布与控制检查 29 和 120 项通过。两次 58 表备份独立核验通过，见轮次记录。
+- 生产 `9bb279aa`，前驱 `bad1886d`，schema 73。体验版 `.238@bad1886` 上传并仅增放行，原 127 版保留。独立策略和完整生产核验通过。收口 `docs(audit): record stability fixes and trial 238 verification`。下一任务为小米 14 同构建复测首搜、翻页、已读及前后台切换，停止于反馈，不提审。
 
 ## 上一批次：排班与通讯录缓存
 
