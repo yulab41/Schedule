@@ -3,7 +3,7 @@
 ## 当前批次：小程序与服务器性能和稳定性复查
 
 - [STABLE-01–04](audit/performance-stability-20261227.md) 从 `5e19e008` 复查生产 `0693be1b` 和体验版 .237。独占 general-4，依赖复用。修复通讯录重复搜索计数、冷搜索不能翻页、旧角标轮询和通知分页覆盖已读。隔离 MySQL 等定向 58 项、小程序 194 项及通知 38 项通过。检查点 `fix(perf): avoid duplicate directory scans and stale mini program requests`。
-- `pnpm verify` 通过，根 1479、Codex 83，最终 Mini 1442 通过/23 跳过，生产构建、包审计和 CI dry-run 通过。下一任务为更新工作台证明、冻结上传候选。已授权核对现场前驱、备份、部署、体验版只增放行与验证。停止于交付记录，手机体验待用户复核，不提审。
+- 应用 `54151bcd` 已推送。`pnpm verify` 通过，根 1479、Codex 83，最终 Mini 1442 通过/23 跳过，生产构建、包审计和 CI dry-run 通过。工作台证明 `chore(release): refresh workbench notification proof` 经血缘和 29 项测试。下一任务是从干净候选核对现场前驱、备份、部署、体验版只增放行与验证。停止于交付记录，手机体验待用户复核，不提审。
 
 ## 上一批次：排班与通讯录缓存
 
